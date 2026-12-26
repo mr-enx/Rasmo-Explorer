@@ -69,7 +69,7 @@ sealed partial class Explorer
         if(message==0x031D) Dispatcher.InvokeAsync(UpdatePaste);
         return IntPtr.Zero;
     }
-    bool AcceptsDrop=>CanAddItems && current.Mode==Mode.Board;
+    bool AcceptsDrop=>CanAddItems && !files.DraggingOut;
     internal bool CanAddItems=>activeDocument==null && !copying && current!=null && (current.Mode!=Mode.Board || boardLayout!=null) &&
         current.Path!=Files.Home && current.Path!=Files.PC && current.Path!=Files.Bin;
     void InitDrop() {
@@ -86,7 +86,7 @@ sealed partial class Explorer
             if(!AcceptsDrop || !e.AllowedEffects.HasFlag(DragDropEffects.Copy)) return;
             if(e.Data.GetData(DataFormats.FileDrop) is string[] sources) {
                 e.Effects=DragDropEffects.Copy;
-                CopyToBoard(sources,null,files.DropPosition(false));
+                CopyToBoard(sources,null,current.Mode==Mode.Board ? files.DropPosition(false) : default);
             }
         };
         SourceInitialized+=(_,_)=>{

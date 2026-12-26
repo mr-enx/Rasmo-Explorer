@@ -2,9 +2,13 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Input;
+using System.Windows.Interop;
+using System.Windows.Media;
 using static Rasmo.Explorer.Ui;
 
 namespace Rasmo.Explorer;
@@ -12,12 +16,107 @@ namespace Rasmo.Explorer;
 sealed partial class FileView
 {
     Entry moveSource;
+    internal bool DraggingOut { get; private set; }
+    Popup dragPreview;
+    TextBlock dragCaption;
+
+    [DllImport("user32.dll")]
+    static extern bool GetCursorPos(out System.Drawing.Point point);
+    [DllImport("user32.dll")]
+    static extern bool SetWindowPos(IntPtr hwnd,IntPtr after,int x,int y,int width,int height,uint flags);
+    [DllImport("user32.dll")]
+    static extern int GetWindowLong(IntPtr hwnd,int index);
+    [DllImport("user32.dll")]
+    static extern int SetWindowLong(IntPtr hwnd,int index,int value);
+    [StructLayout(LayoutKind.Sequential)]
+    struct MonitorInfo {
+        public int size,left,top,right,bottom,workLeft,workTop,workRight,workBottom,flags;
+    }
+    [DllImport("user32.dll")]
+    static extern IntPtr MonitorFromPoint(System.Drawing.Point point,uint flags);
+    [DllImport("user32.dll")]
+    static extern bool GetMonitorInfo(IntPtr monitor,ref MonitorInfo info);
+
+    void ShowDragPreview() {
+        if(dragPreview==null) {
+            var file=moveSource??items[moving];
+            var card=new Border {
+                Background=Brushes.White,CornerRadius=new CornerRadius(4),Padding=new Thickness(5),
+                Child=Icon(file,90,true)
+            };
+            var stack=new StackPanel{Width=100,Children={card}};
+            dragCaption=new TextBlock {
+                Foreground=Brushes.White,Background=Color("224F76"),Padding=new Thickness(4,2,4,2),
+                TextAlignment=TextAlignment.Center,TextTrimming=TextTrimming.CharacterEllipsis
+            };
+            stack.Children.Add(dragCaption);
+            stack.SizeChanged+=(_,_)=>PositionDragPreview();
+            dragPreview=new Popup {
+                PlacementTarget=surface,Placement=PlacementMode.MousePoint,Child=stack,
+                AllowsTransparency=true,IsHitTestVisible=false,StaysOpen=true,Focusable=false
+            };
+            dragPreview.Opened+=(_,_)=>{
+                if(PresentationSource.FromVisual(stack) is not HwndSource source) return;
+                const int extendedStyle=-20,transparent=0x20;
+                SetWindowLong(source.Handle,extendedStyle,GetWindowLong(source.Handle,extendedStyle)|transparent);
+                PositionDragPreview();
+            };
+        }
+        dragCaption.Text=drop>=0 ? "→ "+items[drop].Name : SelectionCount>1 ? SelectionCount+" items" : "";
+        dragCaption.Visibility=dragCaption.Text.Length==0?Visibility.Collapsed:Visibility.Visible;
+        dragPreview.IsOpen=true;
+        PositionDragPreview();
+    }
+
+    void PositionDragPreview()=>PositionDragPreview(dragPreview,64);
+    internal static void PositionDragPreview(Popup preview,double offset) {
+        // OLE owns the mouse outside the view. Keep the transparent popup above the pointer in screen pixels.
+        if(preview?.Child is not FrameworkElement content ||
+            PresentationSource.FromVisual(content) is not HwndSource source || !GetCursorPos(out var p)) return;
+        var scale=source.CompositionTarget.TransformToDevice;
+        int x=p.X-(int)(offset*scale.M11),y=p.Y-(int)((content.ActualHeight+8)*scale.M22);
+        var screen=new MonitorInfo{size=Marshal.SizeOf<MonitorInfo>()};
+        if(GetMonitorInfo(MonitorFromPoint(p,2),ref screen)) {
+            x=Math.Max(screen.left,Math.Min(x,screen.right-(int)(content.ActualWidth*scale.M11)));
+            if(y<screen.top) y=p.Y+(int)(24*scale.M22);
+        }
+        const uint noSize=1,noZOrder=4,noActivate=16;
+        SetWindowPos(source.Handle,IntPtr.Zero,x,y,0,0,noSize|noZOrder|noActivate);
+    }
+
+    void HideDragPreview() {
+        if(dragPreview==null) return;
+        dragPreview.IsOpen=false;
+        dragPreview=null;
+        dragCaption=null;
+    }
+
+    bool StartExternalDrag(Point pointer) {
+        if(new Rect(surface.RenderSize).Contains(pointer)) return false;
+        var delta=pointer-pressed;
+        if(!dragged && Math.Abs(delta.X)<SystemParameters.MinimumHorizontalDragDistance &&
+            Math.Abs(delta.Y)<SystemParameters.MinimumVerticalDragDistance) return false;
+        if(!CanCutSelection) return false;
+
+        var paths=items.Where(IsSelected).Select(f=>f.Path).ToArray();
+        DraggingOut=true;
+        try {
+            SetMoveFolder(-1);
+            ShowDragPreview();
+            // Restore the board preview and release mouse capture before entering the OLE drag loop.
+            CancelGesture();
+            foreach(var pair in visible)
+                if(IsSelected(items[pair.Key])) MediaCard.Release(pair.Value);
+            var data=new DataObject(DataFormats.FileDrop,paths);
+            var effect=DragDrop.DoDragDrop(this,data,DragDropEffects.Copy|DragDropEffects.Move|DragDropEffects.Link);
+            if((effect & DragDropEffects.Move)!=0) Transferred?.Invoke();
+        } catch(System.Runtime.InteropServices.ExternalException ex) {
+            MessageBox.Show(Window.GetWindow(this),ex.Message,"Drag files",MessageBoxButton.OK,MessageBoxImage.Warning);
+        } finally {DraggingOut=false;HideDragPreview();}
+        return true;
+    }
+
     LayoutState fileMoveOrigin;
-    readonly TextBlock moveHint=new() {
-        Background=Color("224F76"),Foreground=Color("FFFFFF"),Padding=new Thickness(9,5,9,5),
-        HorizontalAlignment=HorizontalAlignment.Left,VerticalAlignment=VerticalAlignment.Top,
-        Visibility=Visibility.Collapsed,IsHitTestVisible=false
-    };
 
     void SetMoveFolder(int index) {
         if(drop==index) return;
@@ -59,10 +158,6 @@ sealed partial class FileView
             RenderBoard();
         }
         surface.Cursor=drop>=0 || canMove?Cursors.SizeAll:Cursors.No;
-        moveHint.Text=SelectionCount+(SelectionCount==1?" item":" items")+(drop>=0?" → "+items[drop].Name:"");
-        moveHint.Margin=new Thickness(Math.Max(0,Math.Min(pointer.X+14,surface.ActualWidth-170)),
-            Math.Max(0,Math.Min(pointer.Y+14,surface.ActualHeight-36)),0,0);
-        moveHint.Visibility=Visibility.Visible;
     }
 
     void FinishFiles(Point pointer) {

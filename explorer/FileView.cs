@@ -83,7 +83,7 @@ sealed partial class FileView : DockPanel
         host.Children.Add(boardTools);
         host.Children.Add(toolbarLayer);
         host.Children.Add(selectionBox);
-        host.Children.Add(moveHint);
+        GiveFeedback+=(_,_)=>{if(DraggingOut) PositionDragPreview();};
         BuildCardBar();
         InitBoardTools();
         InitNavigation();
@@ -163,6 +163,8 @@ sealed partial class FileView : DockPanel
             }
         };
         surface.MouseMove+=(_,e)=>{
+            if((moveSource!=null || moving>=0) && e.LeftButton==MouseButtonState.Pressed &&
+                StartExternalDrag(e.GetPosition(surface))) return;
             if(moveSource!=null) PreviewFiles(e.GetPosition(surface));
             else if(selectionStart!=null) UpdateBox(e.GetPosition(surface));
             else if(arrowSource!=null) PreviewArrow(e.GetPosition(surface));
@@ -176,6 +178,7 @@ sealed partial class FileView : DockPanel
                 y=origin.Y+delta.Y;
                 Render();
             }
+            if(dragged && (moveSource!=null || moving>=0)) ShowDragPreview();
         };
         surface.LostMouseCapture+=(_,_)=>ClearGesture();
         surface.MouseUp+=(_,e)=>{

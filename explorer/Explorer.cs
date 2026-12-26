@@ -65,7 +65,7 @@ sealed partial class Explorer : Window
     string empty;
     bool updating,drivesOpen=true;
     Popup menu;
-    public Explorer(string start,bool startOnBoard=false,bool startMasonry=false) {
+    Explorer(string start,bool startOnBoard=false,bool startMasonry=false,Tab initialTab=null) {
         Title="Rasmo Explorer";
         Width=Math.Min(1200,SystemParameters.WorkArea.Width*.92);
         Height=Math.Min(790,SystemParameters.WorkArea.Height*.91);
@@ -134,7 +134,12 @@ sealed partial class Explorer : Window
             if(e.ChangedButton==MouseButton.XButton2) History(true);
         };
         Loaded+=async (_,_)=>{
-            NewTab(start??Files.Pins[0].Path);
+            if(initialTab==null) NewTab(start??Files.Pins[0].Path);
+            else {
+                tabs.Add(initialTab);
+                Switch(initialTab);
+                initialTab=null;
+            }
             if(startMasonry) View(Mode.Masonry);
             else if(startOnBoard) View(Mode.Board);
             _ = Dispatcher.InvokeAsync(WarmBin,System.Windows.Threading.DispatcherPriority.ApplicationIdle);
@@ -171,6 +176,7 @@ sealed partial class Explorer : Window
         WindowChrome.SetIsHitTestVisibleInChrome(tabStrip,true);
         title.Children.Add(tabStrip.Space(8,7));
         title.SizeChanged+=(_,_)=>{if(current!=null) Tabs();};
+        EnableTabDrop(title,controls);
         return title;
     }
     void Tabs() {
@@ -188,6 +194,7 @@ sealed partial class Explorer : Window
             content.Children.Add(label);
             var select=Btn(content,()=>{ if(tab!=current) Switch(tab); },tab.Path);
             select.Style=(Style)FindResource("TabButton");
+            EnableTabDrag(select,tab);
             select.HorizontalContentAlignment=HorizontalAlignment.Stretch;
             bar.Children.Add(select);
             var resting=Color(tab==current?"272727":"202020");

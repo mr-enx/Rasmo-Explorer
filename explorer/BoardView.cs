@@ -95,6 +95,7 @@ sealed partial class FileView
         }
     }
     void ClearGesture() {
+        if(!DraggingOut) HideDragPreview();
         if(moveSource!=null) {
             if(fileMoveOrigin!=null) {
                 gridLayout.Rollback(fileMoveOrigin);
@@ -102,7 +103,6 @@ sealed partial class FileView
                 mapContent=null;
             }
             moveSource=null;
-            moveHint.Visibility=Visibility.Collapsed;
             SetMoveFolder(-1);
             if(board) RenderBoard();
         }
