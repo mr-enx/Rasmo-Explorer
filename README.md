@@ -1,37 +1,42 @@
 # Rasmo Explorer
 
-**A visual file manager for Windows by [Benyamin Mehrabifar](https://Genius-Programmer.com)**
+**A Windows file manager with a built-in board view**  
+Created by [Benyamin Mehrabifar · Genius-Programmer.com](https://Genius-Programmer.com)
 
-What if you could open a project folder and see where you left off?
+Open a folder in Rasmo and you’ll recognize the tabs, address bar, file list and thumbnails from Windows File Explorer. Choose **View → Board** and that same folder becomes a zoomable workspace.
 
-Rasmo lets you arrange files on a board, play video and music, and leave notes beside the files they describe. You can also write a full document inside the folder.
+[![From a familiar file list to dragging a video onto the board and playing it](preview.gif)](https://raw.githubusercontent.com/mr-enx/Rasmo-Explorer/main/Rasmo-Explorer.mp4)
 
-[![Watch the Rasmo Explorer demo. A sunset video, a soundtrack and two editing notes share one frame.](preview.gif)](https://raw.githubusercontent.com/mr-enx/Rasmo-Explorer/main/Rasmo-Explorer.mp4)
+**[Download the full 64-second demo with music (MP4)](https://raw.githubusercontent.com/mr-enx/Rasmo-Explorer/main/Rasmo-Explorer.mp4)** · [Creator’s website](https://Genius-Programmer.com)
 
-**[View the demo release](https://github.com/mr-enx/Rasmo-Explorer/releases/tag/demo)** · [Download MP4](https://raw.githubusercontent.com/mr-enx/Rasmo-Explorer/main/Rasmo-Explorer.mp4) · [Genius-Programmer.com](https://Genius-Programmer.com)
+## From a folder to a film project
 
-![Video and audio cards with two notes inside the Sunset frame](board.png)
+In the demo, the Final cut folder already contains a soundtrack. I drag a video from another folder onto the board. Rasmo copies it into Final cut, where I can resize its card and press play. The audio file sits just below it, with its own waveform and playback controls.
 
-## One folder, one short film
+I put both files in a frame and leave a note beside each. Later I can search for `beat` to find “Fade out on the last beat,” even though the audio file is named `Glow.wav`.
 
-In the demo, I’m editing a sunset sequence. I want to remember when to cut the picture and when to fade the music.
+![Video, music and editing notes together in a frame](board.png)
 
-- **Board view** lets me position the clip and soundtrack together, put a frame around them and add a note beside each one. I can draw arrows between related items and zoom out to see the whole project.
-- **Media playback** lets me review the shot and listen to the track directly on their cards.
-- **Board search** finds filenames and text on the board. I type `beat` and Rasmo finds my note, “Fade out on the last beat.”
-- **Documents** gives me room for the full edit brief, with headings, formatted text, images and tables. I can save it locally and export a Word document (.docx).
+## What you can do in Rasmo
 
-![Rasmo’s document editor showing the picture and sound directions for Sunset](document.png)
+| Time | Workflow |
+| --- | --- |
+| 0:00 | Browse folders, sort files and switch between details, thumbnails and Board. |
+| 0:09 | Drag a clip into a project, resize its card and play video and music on the board. |
+| 0:27 | Organize files on a whiteboard with frames and notes. Search filenames and board text. |
+| 0:38 | Write a formatted document in the folder, save locally and export a Word file (.docx). |
+| 0:43 | Preview SVG artwork and GLB models side by side. |
+| 0:47 | Arrange and resize image cards, annotate a layout and export the composition as PNG. |
+| 0:51 | Check which apps are using a file. The separate File Locksmith command opens PowerToys. |
+| 0:54 | Compress or extract ZIP and RAR archives through an installed copy of WinRAR. |
+
+![A project brief in the built-in document editor](document.png)
 
 ## A proposal for Windows File Explorer
 
-I’d love to see Microsoft offer a board view alongside the familiar folder views in Windows. File names tell me what I have. The layout and notes help me remember what I decided. Keeping both in the folder makes it simpler to pick up a project again.
+I’d love to see Microsoft offer Board alongside Details and Icons in Windows File Explorer. When I reopen a project, I want to see which clip goes with which track and where I planned to make the cut. A folder can hold those decisions alongside the files.
 
-## What would you put on a board?
+[What would you put on your board?](https://github.com/mr-enx/Rasmo-Explorer/issues/new)
 
-[Share a workflow or suggestion](https://github.com/mr-enx/Rasmo-Explorer/issues/new). Tell me what you work on and what you usually have to look up when you reopen a folder.
-
-This repository hosts the project overview and demo. Rasmo Explorer is an independent project by [Benyamin Mehrabifar](https://Genius-Programmer.com).
-
-
+Rasmo Explorer is an independent project. This repository contains the overview and an edited walkthrough built from Rasmo screen captures, with animated cursor movements and media playback.
 
