@@ -6,9 +6,9 @@ What if you could open a project folder and see where you left off?
 
 Rasmo lets you arrange files on a board, play video and music, and leave notes beside the files they describe. You can also write a full document inside the folder.
 
-[![Watch the Rasmo Explorer demo. A sunset video, a soundtrack and two editing notes share one frame.](preview.gif)](https://github.com/mr-enx/Rasmo-Explorer/releases/download/demo/Rasmo-Explorer.mp4)
+[![Watch the Rasmo Explorer demo. A sunset video, a soundtrack and two editing notes share one frame.](preview.gif)](https://raw.githubusercontent.com/mr-enx/Rasmo-Explorer/main/Rasmo-Explorer.mp4)
 
-**[View the demo release](https://github.com/mr-enx/Rasmo-Explorer/releases/tag/demo)** · [Download MP4](https://github.com/mr-enx/Rasmo-Explorer/releases/download/demo/Rasmo-Explorer.mp4) · [Genius-Programmer.com](https://Genius-Programmer.com)
+**[View the demo release](https://github.com/mr-enx/Rasmo-Explorer/releases/tag/demo)** · [Download MP4](https://raw.githubusercontent.com/mr-enx/Rasmo-Explorer/main/Rasmo-Explorer.mp4) · [Genius-Programmer.com](https://Genius-Programmer.com)
 
 ![Video and audio cards with two notes inside the Sunset frame](board.png)
 
@@ -32,5 +32,6 @@ I’d love to see Microsoft offer a board view alongside the familiar folder vie
 [Share a workflow or suggestion](https://github.com/mr-enx/Rasmo-Explorer/issues/new). Tell me what you work on and what you usually have to look up when you reopen a folder.
 
 This repository hosts the project overview and demo. Rasmo Explorer is an independent project by [Benyamin Mehrabifar](https://Genius-Programmer.com).
+
 
 
