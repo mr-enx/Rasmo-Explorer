@@ -1,0 +1,232 @@
+using System;
+using System.IO;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.ComTypes;
+using System.Text;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
+using System.Windows.Interop;
+using static Rasmo.Explorer.Ui;
+
+namespace Rasmo.Explorer;
+
+sealed partial class FileView
+{
+    ContextMenu ItemMenu(Entry file) {
+        if(file.InBin) return BinMenu();
+        var menu=new AppMenu();
+        var owner=Window.GetWindow(this);
+        var hwnd=new WindowInteropHelper(owner).Handle;
+        if(file.Path.Length==3 && file.Path[1]==':' && file.Path[2]=='\\' && !groupSelection.Contains(file))
+            return DriveTools.Menu((Explorer)owner,file.Path,()=>OpenEntry(file));
+        bool editable=CanCut(file);
+        void Add(string name,string icon,Action action,bool enabled=true) {
+            menu.AddCommand(name,icon,()=>{
+
+                try {action();}
+                catch(Exception ex) {MessageBox.Show(owner,ex.Message,name,MessageBoxButton.OK,MessageBoxImage.Warning);}
+            },enabled);
+        }
+        void AddActions(bool group) {
+            var explorer=owner as Explorer;
+            Add("Copy","\uE8C8",()=>CopySelection(false));
+            Add("Cut","\uE8C6",()=>CopySelection(true),group?CanCutSelection:editable);
+            Add("Paste","\uE77F",()=>explorer.PasteFiles(),explorer?.CanPasteHere==true);
+            Add("Duplicate","\uE8A5",()=>explorer.Duplicate(items.Where(IsSelected).Select(f=>f.Path).ToArray()),explorer?.CanAddItems==true);
+            var paths=group?items.Where(IsSelected).Select(f=>f.Path).ToArray():new[]{file.Path};
+            if(paths.Length>0 && paths.All(p=>Path.GetDirectoryName(p)!=null)) {
+                var compress=new MenuItem{Header="Compress to ...",Icon=Glyph("\uE8B7"),ItemContainerStyle=menu.ItemContainerStyle};
+                foreach(var format in new[]{"ZIP","RAR"}) {
+                    var option=new MenuItem{Header=format+" file",Icon=Glyph("\uE7B8")};
+                    option.Click+=(_,_)=>ArchiveDialog(paths,format);
+                    compress.Items.Add(option);
+                }
+                menu.Items.Add(compress);
+                if(paths.Length==1 && !file.Folder && Archives.Supported(file.Path))
+                    Add("Extract...","\uE8B7",()=>ArchiveDialog(paths,null));
+            }
+            Add("Delete","\uE74D",DeleteSelection,group?CanDeleteSelection:CanRecycle(file));
+        }
+        void WindowsMenu(string[] paths) {
+            Add("Windows Shell…","\uE712",()=>ShellCommands.WithMenu(owner,paths));
+        }
+        if(groupSelection.Contains(file)) {
+            AddActions(true);
+            Add("Rename","\uE8AC",()=>RenameItem(file),CanCutSelection);
+            WindowsMenu(items.Where(IsSelected).Select(f=>f.Path).ToArray());
+            return menu;
+        }
+        if(!file.Folder && Files.Same(Path.GetExtension(file.Path),".iso"))
+            Add("Mount ISO","\uE958",()=>DriveTools.Mount((Explorer)owner,file.Path));
+        Add("Open with","\uE8E5",()=>ItemShell.OpenWith(hwnd,file.Path),!file.Folder);
+        if(!file.Folder && Files.Same(Path.GetExtension(file.Path),".lnk"))
+            Add("Open file location","\uE838",()=>ItemShell.OpenFileLocation(file.Path));
+        Add("Unlock with File Locksmith","\uE785",()=>ItemShell.Unlock(file.Path));
+        menu.AddDivider();
+        AddActions(false);
+        Add("Rename","\uE8AC",()=>RenameItem(file),editable);
+        menu.AddDivider();
+        Add("Properties","\uE946",()=>ItemShell.Properties(hwnd,file.Path));
+        WindowsMenu(new[]{file.Path});
+        return menu;
+    }
+
+    static bool CanCut(Entry file)=>!file.InBin && Path.GetDirectoryName(file.Path)!=null &&
+        !Array.Exists(Files.Pins,p=>Files.Same(p.Path,file.Path));
+
+    internal bool CanCutSelection=>Selected!=null?CanCut(Selected):groupSelection.Count>0 && groupSelection.All(CanCut);
+    internal bool CanDeleteSelection=>Selected!=null?CanRecycle(Selected):groupSelection.Count>0 && groupSelection.All(CanRecycle);
+    internal void RenameSelection() {
+        if(!CanCutSelection) return;
+        try {RenameItem(Selected??items.First(IsSelected));}
+        catch(Exception ex) {MessageBox.Show(Window.GetWindow(this),ex.Message,"Rename",MessageBoxButton.OK,MessageBoxImage.Warning);}
+    }
+    internal void CopySelection(bool cut) {
+        if(items.Any(f=>f.InBin && IsSelected(f))) return;
+        var selected=items.Where(IsSelected).ToArray();
+        var marks=board && !cut?SelectedMarks().ToArray():Array.Empty<BoardMark>();
+        if((selected.Length==0 && marks.Length==0) || (cut && !selected.All(CanCut))) return;
+        try {
+            var data=selected.Length==0?new DataObject():FileData(selected.Select(f=>f.Path).ToArray(),cut);
+            if(marks.Length>0) SetBoardClipboard(data,marks);
+            else Clipboard.SetDataObject(data,true);
+        } catch(ExternalException ex) {
+            MessageBox.Show(Window.GetWindow(this),ex.Message,"Clipboard");
+        }
+    }
+
+    static DataObject FileData(string path,bool cut)=>FileData(new[]{path},cut);
+    static DataObject FileData(string[] paths,bool cut) {
+        var data=new DataObject();
+        var list=new System.Collections.Specialized.StringCollection();
+        list.AddRange(paths);
+        data.SetFileDropList(list);
+        data.SetData("Preferred DropEffect",new MemoryStream(BitConverter.GetBytes((int)(cut?DragDropEffects.Move:DragDropEffects.Copy))));
+        return data;
+    }
+
+    void RenameItem(Entry file) {
+        var batch=items.Where(IsSelected).OrderBy(f=>f==file?0:1).ToArray();
+        if(batch.Length<2) batch=new[]{file};
+        var name=batch.Length>1 && !file.Folder?Path.GetFileNameWithoutExtension(file.Path):Path.GetFileName(file.Path);
+        var dialog=new Window{Owner=Window.GetWindow(this),Title="Rename",Width=390,
+            SizeToContent=SizeToContent.Height,WindowStartupLocation=WindowStartupLocation.CenterOwner,
+            Background=Color("242424"),ResizeMode=ResizeMode.NoResize,ShowInTaskbar=false};
+        var input=new TextBox{Text=name,Height=36,Background=Color("363636"),MaxLength=255};
+        var body=new StackPanel().Space(16,16,16,16);
+        body.Children.Add(input);
+        var ok=Btn("Rename",()=>{
+            var value=input.Text;
+            if((file.Folder && Files.Same(value,FolderData.Name)) || string.IsNullOrWhiteSpace(value) || value.IndexOfAny(Path.GetInvalidFileNameChars())>=0 ||
+               value.EndsWith(".") || value.EndsWith(" ")) {
+                MessageBox.Show(dialog,"Enter a valid file name.","Rename");
+                return;
+            }
+            dialog.DialogResult=true;
+        },null,86);
+        ok.IsDefault=true;
+        ok.Background=Color("17577E");
+        var cancel=Btn("Cancel",()=>dialog.DialogResult=false,null,76);
+        cancel.IsCancel=true;
+        var buttons=Row(cancel,ok);
+        buttons.HorizontalAlignment=HorizontalAlignment.Right;
+        body.Children.Add(buttons.Space(0,12));
+        dialog.Content=body;
+        dialog.Loaded+=(_,_)=>{
+            input.Focus();
+            int dot=name.LastIndexOf('.');
+            input.Select(0,batch.Length==1 && !file.Folder && dot>0?dot:name.Length);
+        };
+        if(dialog.ShowDialog()!=true || batch.Length==1 && name==input.Text) return;
+        var paths=batch.Select(f=>f.Path).ToArray();
+        var targets=batch.Length==1?new[]{Path.Combine(Path.GetDirectoryName(file.Path),input.Text)}:
+            BatchNames(paths,input.Text);
+        foreach(var entry in batch)
+            if(visible.TryGetValue(Array.IndexOf(items,entry),out var tile)) MediaCard.Release(tile);
+        RenamePaths(paths,targets);
+        Transferred?.Invoke();
+    }
+}
+
+static class ItemShell
+{
+    [StructLayout(LayoutKind.Sequential,CharSet=CharSet.Unicode)]
+    struct OpenAsInfo {public string path,category; public int flags;}
+    [DllImport("shell32.dll",ExactSpelling=true)]
+    static extern int SHOpenWithDialog(IntPtr owner,ref OpenAsInfo info);
+    [DllImport("shell32.dll",CharSet=CharSet.Unicode,ExactSpelling=true)]
+    static extern bool SHObjectProperties(IntPtr owner,int type,string path,string page);
+    internal static void OpenWith(IntPtr owner,string path) {
+        var info=new OpenAsInfo{path=path,flags=4};
+        int result=SHOpenWithDialog(owner,ref info);
+        if(result!=unchecked((int)0x800704C7)) Marshal.ThrowExceptionForHR(result);
+    }
+    internal static void Properties(IntPtr owner,string path,string page=null) {
+        if(!SHObjectProperties(owner,2,path,page)) throw new IOException("Windows could not display properties.");
+    }
+
+    [ComImport,Guid("000214F9-0000-0000-C000-000000000046"),InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IShellLinkW {
+        [PreserveSig]
+        int GetPath([Out,MarshalAs(UnmanagedType.LPWStr)] StringBuilder path,int length,IntPtr findData,uint flags);
+    }
+    [DllImport("shell32.dll",CharSet=CharSet.Unicode,ExactSpelling=true,PreserveSig=false)]
+    static extern void SHParseDisplayName(string path,IntPtr context,out IntPtr item,uint attributes,IntPtr resultAttributes);
+    [DllImport("shell32.dll",ExactSpelling=true,PreserveSig=false)]
+    static extern void SHOpenFolderAndSelectItems(IntPtr item,uint count,IntPtr children,uint flags);
+
+    internal static void OpenFileLocation(string shortcutPath) {
+        var shellLink=new Guid("00021401-0000-0000-C000-000000000046");
+        var shortcut=(IShellLinkW)Activator.CreateInstance(Type.GetTypeFromCLSID(shellLink));
+        IntPtr item=IntPtr.Zero;
+        try {
+            ((IPersistFile)shortcut).Load(shortcutPath,0);
+            var target=new StringBuilder(260);
+            Marshal.ThrowExceptionForHR(shortcut.GetPath(target,target.Capacity,IntPtr.Zero,0));
+            var path=target.ToString();
+            if(!File.Exists(path) && !Directory.Exists(path))
+                throw new FileNotFoundException("The shortcut target could not be found.");
+            SHParseDisplayName(path,IntPtr.Zero,out item,0,IntPtr.Zero);
+            SHOpenFolderAndSelectItems(item,0,IntPtr.Zero,0);
+        } finally {
+            if(item!=IntPtr.Zero) Marshal.FreeCoTaskMem(item);
+            Marshal.ReleaseComObject(shortcut);
+        }
+    }
+
+    // Invoke the same PowerToys shell extension used by Explorer.
+    [ComImport,Guid("A08CE4D0-FA25-44AB-B57C-C7B1C323E0B9"),InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IExplorerCommand {
+        void GetTitle(IntPtr items,out IntPtr title);
+        void GetIcon(IntPtr items,out IntPtr icon);
+        void GetToolTip(IntPtr items,out IntPtr tip);
+        void GetCanonicalName(out Guid name);
+        void GetState(IntPtr items,bool slow,out int state);
+        void Invoke(IntPtr items,IntPtr context);
+    }
+    [DllImport("shell32.dll",CharSet=CharSet.Unicode,ExactSpelling=true,PreserveSig=false)]
+    static extern void SHCreateItemFromParsingName(string path,IntPtr context,ref Guid iid,out IntPtr item);
+    [DllImport("shell32.dll",ExactSpelling=true,PreserveSig=false)]
+    static extern void SHCreateShellItemArrayFromShellItem(IntPtr item,ref Guid iid,out IntPtr array);
+    internal static void Unlock(string path) {
+        var clsid=new Guid("AAF1E27D-4976-49C2-8895-AAFA743C0A7E");
+        var itemId=new Guid("43826D1E-E718-42EE-BC55-A1E261C37BFE");
+        var arrayId=new Guid("B63EA76D-1F85-456F-A19C-48159EFA858B");
+        IntPtr item=IntPtr.Zero,array=IntPtr.Zero;
+        IExplorerCommand command=null;
+        try {
+            command=(IExplorerCommand)Activator.CreateInstance(Type.GetTypeFromCLSID(clsid));
+            SHCreateItemFromParsingName(path,IntPtr.Zero,ref itemId,out item);
+            SHCreateShellItemArrayFromShellItem(item,ref arrayId,out array);
+            command.Invoke(array,IntPtr.Zero);
+        } catch(COMException ex) when(ex.ErrorCode==unchecked((int)0x80040154)) {
+            throw new InvalidOperationException("Install PowerToys and enable File Locksmith.");
+        } finally {
+            if(array!=IntPtr.Zero) Marshal.Release(array);
+            if(item!=IntPtr.Zero) Marshal.Release(item);
+            if(command!=null) Marshal.ReleaseComObject(command);
+        }
+    }
+}

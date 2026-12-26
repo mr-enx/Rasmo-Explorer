@@ -1,0 +1,181 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Windows;
+using System.Windows.Interop;
+using System.Windows.Media.Imaging;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Windows.Threading;
+using Microsoft.Win32;
+
+namespace Rasmo.Explorer;
+
+record Entry(string Path, string Name, bool Folder, string Type, long Size = -1,
+             DateTime Modified = default, bool Hidden = false, long Free = -1)
+{
+    public string BinId {get;init;}
+    public string OriginalFolder {get;init;}
+    public string OriginalName {get;init;}
+    public bool InBin=>BinId!=null;
+    public string SearchName=>OriginalName??System.IO.Path.GetFileName(Path);
+    public string SizeText => Size < 0 ? "" : Free >= 0
+        ? $"{Free / 1073741824d:N1} GB free of {Size / 1073741824d:N1} GB"
+        : $"{Math.Ceiling(Size / 1024d):N0} KB";
+    public string DateText => Modified == default ? "" : Modified.ToString("g");
+    public string Tip => string.Join("\n", new[]{ Name, Type, SizeText, DateText, OriginalFolder }.Where(s => !string.IsNullOrEmpty(s)));
+}
+
+static class Files
+{
+    internal const string Home = "Home", PC = "This PC", Bin = "Recycle Bin";
+    internal const int ModifiedSort = 1;
+    const string Options = @"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced";
+    public static bool ShowHidden = (int)Registry.GetValue(Options, "Hidden", 2) == 1;
+    public static bool Extensions = (int)Registry.GetValue(Options, "HideFileExt", 1) == 0;
+    static readonly bool ShowSystem = (int)Registry.GetValue(Options, "ShowSuperHidden", 0) == 1;
+    static string Downloads() => Registry.GetValue(
+        @"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders",
+        "{374DE290-123F-4565-9164-39C4925E467B}", null) as string
+        ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
+
+    public static readonly Entry[] Pins = {
+        new(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "Desktop", true, "File folder"),
+        new(Downloads(), "Downloads", true, "File folder"),
+        new(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "Documents", true, "File folder"),
+        new(Environment.GetFolderPath(Environment.SpecialFolder.MyPictures), "Pictures", true, "File folder"),
+        new(Environment.GetFolderPath(Environment.SpecialFolder.MyMusic), "Music", true, "File folder"),
+        new(Environment.GetFolderPath(Environment.SpecialFolder.MyVideos), "Videos", true, "File folder")
+    };
+    public static string Label(string path) => Pins.FirstOrDefault(e => Same(e.Path,path))?.Name
+        ?? (path.Length == 3 && path[1]==':' ? "Local Disk (" + path.Substring(0,2) + ")" : Path.GetFileName(path));
+    public static bool Same(string a,string b) => string.Equals(a,b,StringComparison.OrdinalIgnoreCase);
+    public static string Parent(string path) => path == Home || path == PC || path == Bin ? null : Directory.GetParent(path)?.FullName ?? PC;
+    public static string Resolve(string source, string current)
+    {
+        string input = Environment.ExpandEnvironmentVariables(source.Trim().Trim('"'));
+        if (Same(input,Home)) return Home;
+        if (Same(input,PC)) return PC;
+        if (Same(input,Bin) || Same(input,"shell:RecycleBinFolder")) return Bin;
+        if (input.Length==2 && input[1]==':') input += "\\";
+        if (input.Length==0) throw new ArgumentException();
+        if (!Path.IsPathRooted(input))
+            input = Path.Combine(current == Home || current == PC || current == Bin ? Pins[0].Path : current, input);
+        string full = Path.GetFullPath(input);
+        return full.Length <= Path.GetPathRoot(full).Length ? full : full.TrimEnd('\\');
+    }
+    public static Entry[] Drives() => DriveInfo.GetDrives().Select(d => {
+        var entry = new Entry(d.Name,Label(d.Name),true,d.DriveType+" drive");
+        try {
+            if (d.DriveType != DriveType.Network && d.IsReady)
+                return entry with { Name = d.VolumeLabel.Length>0 ? $"{d.VolumeLabel} ({d.Name.Substring(0,2)})" : entry.Name,
+                                    Size=d.TotalSize, Free=d.AvailableFreeSpace };
+        } catch (IOException) {} catch (UnauthorizedAccessException) {}
+        return entry;
+    }).ToArray();
+
+    public static void Sort(Entry[] entries,int field,bool descending) {
+        Array.Sort(entries,(a,b)=>{
+            if(field!=ModifiedSort && a.Folder!=b.Folder) return a.Folder ? -1 : 1;
+            int order=field switch {
+                ModifiedSort=>a.Modified.CompareTo(b.Modified),2=>Shell.StrCmpLogicalW(a.Type,b.Type),
+                3=>a.Size.CompareTo(b.Size),_=>0};
+            if(order==0) order=Shell.StrCmpLogicalW(a.Name,b.Name);
+            return descending ? -order : order;
+        });
+    }
+
+    public static Entry[] Read(string path, CancellationToken token)
+    {
+        if (path == Home) return Pins.Where(p=>p.Path.Length>0).Concat(Drives()).ToArray();
+        if (path == PC) return Drives();
+        if (path == Bin) return ShellCommands.BinEntries(token);
+        if(path.Split(Path.DirectorySeparatorChar).Any(part=>Same(part,FolderData.Name))) return Array.Empty<Entry>();
+        var result = new List<Entry>();
+        var types = new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var f in new DirectoryInfo(path).EnumerateFileSystemInfos()) {
+            token.ThrowIfCancellationRequested();
+            try {
+                if(f is DirectoryInfo && Same(f.Name,FolderData.Name)) continue;
+                var flags = f.Attributes;
+                bool hidden = flags.HasFlag(FileAttributes.Hidden);
+                if (hidden && (!ShowHidden || (!ShowSystem && flags.HasFlag(FileAttributes.System)))) continue;
+                bool folder = f is DirectoryInfo;
+                string type = "File folder";
+                if (!folder && !types.TryGetValue(f.Extension, out type))
+                    types[f.Extension] = type = Shell.TypeName(f.Extension);
+                string name = !folder && !Extensions && f.Name.Length > f.Extension.Length
+                    ? Path.GetFileNameWithoutExtension(f.Name) : f.Name;
+                result.Add(new(f.FullName,name,folder,type,folder ? -1 : ((FileInfo)f).Length, f.LastWriteTime,hidden));
+            } catch (FileNotFoundException) {} catch (DirectoryNotFoundException) {}
+              catch (UnauthorizedAccessException) {}
+        }
+        return result.ToArray();
+    }
+}
+
+static class Shell
+{
+    [DllImport("shlwapi.dll", CharSet=CharSet.Unicode, ExactSpelling=true)]
+    public static extern int StrCmpLogicalW(string a,string b);
+
+    [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)]
+    struct FileInfo {
+        public IntPtr Icon;
+        public int Index;
+        public uint Attributes;
+        [MarshalAs(UnmanagedType.ByValTStr,SizeConst=260)] public string Name;
+        [MarshalAs(UnmanagedType.ByValTStr,SizeConst=80)] public string Type;
+    }
+    [DllImport("shell32.dll",CharSet=CharSet.Unicode)]
+    static extern IntPtr SHGetFileInfo(string path,uint attributes,out FileInfo info,uint size,uint flags);
+    public static string TypeName(string ext) {
+        SHGetFileInfo("file"+ext,0x80,out var info,(uint)Marshal.SizeOf(typeof(FileInfo)),0x410);
+        return string.IsNullOrEmpty(info.Type) ? "File" : info.Type;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct PixelSize { public int Width,Height; }
+    [ComImport, Guid("bcc18b79-ba16-442f-80c4-8a59c30c463b"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IImageFactory {
+        [PreserveSig] int GetImage(PixelSize size,uint flags,out IntPtr bitmap);
+    }
+    [DllImport("shell32.dll",CharSet=CharSet.Unicode,ExactSpelling=true)]
+    static extern int SHCreateItemFromParsingName(string path,IntPtr context,ref Guid iid,out IImageFactory item);
+    [DllImport("gdi32.dll")] static extern bool DeleteObject(IntPtr bitmap);
+
+    // Keep thumbnail handlers off the UI thread, including slow video codecs.
+    static readonly TaskCompletionSource<Dispatcher> worker = new();
+    static Shell() {
+        var thread = new Thread(() => {
+            worker.SetResult(Dispatcher.CurrentDispatcher);
+            Dispatcher.Run();
+        }) { IsBackground = true };
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+    }
+    public static async Task<BitmapSource> Image(Entry file,int size,CancellationToken token) {
+        if(size>32 && !file.Folder && ModelPreview.Supports(Path.GetExtension(file.Path).ToLowerInvariant())) {
+            try {return (await MediaCard.Thumbnail(file,0,token)).image;}
+            catch(Exception ex) when(ex is not OperationCanceledException) {System.Diagnostics.Debug.WriteLine(ex.Message);}
+        }
+        var dispatcher = await worker.Task;
+        return await dispatcher.InvokeAsync(()=>Load(file.Path,size),DispatcherPriority.Background,token);
+    }
+    static BitmapSource Load(string path,int size) {
+        var iid = typeof(IImageFactory).GUID;
+        if (SHCreateItemFromParsingName(path,IntPtr.Zero,ref iid,out var item)<0) return null;
+        IntPtr bitmap = IntPtr.Zero;
+        try {
+            if (item.GetImage(new PixelSize{Width=size,Height=size},size<=32 ? 4u : 0u,out bitmap)<0) return null;
+            var image = Imaging.CreateBitmapSourceFromHBitmap(bitmap,IntPtr.Zero,Int32Rect.Empty,BitmapSizeOptions.FromEmptyOptions());
+            image.Freeze();
+            return image;
+        } finally {
+            if (bitmap!=IntPtr.Zero) DeleteObject(bitmap);
+            Marshal.ReleaseComObject(item);
+        }
+    }
+}

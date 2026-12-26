@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src data: blob:; font-src 'self'; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<title>Documents</title><link rel="stylesheet" href="main.css"></head>
+<body>
+<header>
+ <svg class="logo" viewBox="0 0 32 40" aria-label="Document"><path fill="#4285f4" d="M4 0h16l12 12v24a4 4 0 01-4 4H4a4 4 0 01-4-4V4a4 4 0 014-4"/><path fill="#a8c7fa" d="M20 0v12h12"/><path stroke="white" stroke-width="2" d="M7 19h18M7 24h18M7 29h12"/></svg>
+ <div class="identity"><div class="head"><input id="title" dir="auto" maxlength="120" aria-label="Document title" placeholder="Untitled document"><span id="state"></span></div><nav id="menus"></nav></div>
+ <div id="actions"></div>
+</header>
+<div id="bar"></div>
+<section id="body">
+ <aside><div class="asidehead"><b>Document outline</b><span id="closeOutline"></span></div><div id="outline"></div></aside>
+ <main id="scroll"><div id="sheet"><div id="ruler"></div><article id="paper"></article></div></main>
+</section>
+<div id="find" hidden><input dir="auto" id="query" placeholder="Find in document"><span id="results"></span></div>
+<footer><span id="count"></span><span id="path"></span></footer>
+<div id="popup" hidden></div>
+<dialog id="dialog"><form method="dialog"><h3></h3><div id="formFields"></div><div class="dialogbuttons"><button value="cancel" formnovalidate>Cancel</button><button id="submit" class="primary" value="ok">Insert</button></div></form></dialog>
+<input type="file" id="image" hidden accept="image/png,image/jpeg,image/gif,image/webp">
+<script src="main.js"></script>
+</body></html>
