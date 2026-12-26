@@ -17,11 +17,14 @@ enum Mode { ExtraLarge, Large, Medium, Small, List, Details, Tiles, Content, Boa
 
 sealed partial class FileView : DockPanel
 {
+    const double ItemGap=8;
     readonly Canvas surface = new(){ClipToBounds=true,Focusable=true};
     readonly ScrollBar scroll = new(){Minimum=0,SmallChange=40};
     readonly Grid header = new(){ Height=33 };
     readonly TextBlock message=Text("",SystemFonts.IconFontSize,"CCCCCC");
     readonly Dictionary<int,Border> visible = new();
+    const double CutOpacity=.42;
+    HashSet<string> cutPaths=new(StringComparer.OrdinalIgnoreCase);
     public Action<string> Open;
     public Action<string> OpenInTab;
     public Action<int> Sort;
@@ -51,10 +54,10 @@ sealed partial class FileView : DockPanel
     int columns=1;
     bool home;
     int driveStart;
-    TextBlock driveHeading;
+    TextBlock pinHeading,driveHeading;
     bool HomeTiles => home && Mode==Mode.Tiles;
     int Slot(int i) => HomeTiles && i>=driveStart ? i+(columns-driveStart%columns)%columns : i;
-    double ItemTop(int i) => Slot(i)/columns*cellHeight+(HomeTiles && i>=driveStart ? 34 : 0);
+    double ItemTop(int i) => Slot(i)/columns*cellHeight+(HomeTiles ? (driveStart>0?34:0)+(i>=driveStart?34:0) : 0);
     static readonly Mode[] wheelViews={Mode.Content,Mode.Tiles,Mode.Details,Mode.List,
         Mode.Small,Mode.Medium,Mode.Large,Mode.ExtraLarge};
     int wheelRemainder;
@@ -275,7 +278,7 @@ sealed partial class FileView : DockPanel
         return true;
     }
 
-    void OpenEntry(Entry file) {
+    internal void OpenEntry(Entry file) {
         if(file.InBin) {BinAction("properties");return;}
         if(file.Folder) {
             Open(file.Path);
@@ -307,10 +310,10 @@ sealed partial class FileView : DockPanel
         surface.Children.Clear();
         visible.Clear();
         wheelRemainder=0;
+        UpdateMasonryRatios(files,preserve && Mode==Mode.Masonry && mode==Mode.Masonry);
         Mode=mode;
         items=files;
         masonryCells=Array.Empty<Rect>();
-        masonryRatios.Clear();
         gridLayout=layout;
         indices.Clear();
         if(board) for(int i=0;i<items.Length;i++) indices[items[i].Path]=i;
@@ -474,9 +477,14 @@ sealed partial class FileView : DockPanel
             x=Math.Max(8,(surface.ActualWidth-columns*Spacing+Step)/2);
         }
         if(!board) {
+            cellHeight+=ItemGap-2;
             surface.Children.Clear();
             visible.Clear();
             scroll.ViewportSize=surface.ActualHeight;
+            if(HomeTiles && driveStart>0) {
+                pinHeading=Text("Pinned",14,"DFDFDF");
+                surface.Children.Add(pinHeading);
+            }
             if(HomeTiles && driveStart<items.Length) {
                 driveHeading=Text("Devices and drives",14,"DFDFDF");
                 surface.Children.Add(driveHeading);
@@ -518,6 +526,10 @@ sealed partial class FileView : DockPanel
         if(board) {RenderBoard();return;}
         if(Mode==Mode.Masonry) {RenderMasonry();return;}
         if(HomeTiles) {
+            if(driveStart>0) {
+                Canvas.SetLeft(pinHeading,x+7);
+                Canvas.SetTop(pinHeading,y+7);
+            }
             if(driveStart<items.Length) {
                 Canvas.SetLeft(driveHeading,x+7);
                 Canvas.SetTop(driveHeading,y+ItemTop(driveStart)-27);
@@ -553,13 +565,25 @@ sealed partial class FileView : DockPanel
             Canvas.SetTop(tile,y+r*cellHeight);
         }
     }
+    internal void UpdateCutPaths(string[] paths) {
+        paths??=Array.Empty<string>();
+        if(cutPaths.SetEquals(paths)) return;
+        cutPaths=new HashSet<string>(paths,StringComparer.OrdinalIgnoreCase);
+        if(board) Render();
+        else foreach(var pair in visible)
+            pair.Value.Opacity=TileOpacity(items[pair.Key]);
+    }
+
+    bool IsCut(Entry file)=>!file.InBin && cutPaths.Contains(file.Path);
+    double TileOpacity(Entry file)=>IsCut(file)?CutOpacity:file.Hidden?.65:1;
+
     Border MakeTile(int index) {
         var f=items[index];
         double side=board?gridLayout.StyleOf(f.Path).Size*Step:0;
         var tile=new Border {
-            Width=board?side:cellWidth-2,Height=board?gridLayout.Rows(f.Path)*Step:cellHeight-2,
+            Width=board?side:cellWidth-ItemGap,Height=board?gridLayout.Rows(f.Path)*Step:cellHeight-ItemGap,
             Background=BackgroundFor(f,false),CornerRadius=new CornerRadius(board?3:4),
-            ToolTip=f.Tip,ClipToBounds=true,Opacity=f.Hidden?.65:1
+            ToolTip=f.Tip,ClipToBounds=true,Opacity=TileOpacity(f)
         };
         if(board) { tile.BorderBrush=Color("383838");tile.BorderThickness=new Thickness(.6); }
         if(f.Folder && !f.InBin) tile.PreviewMouseDown+=(_,e)=>{
@@ -642,6 +666,7 @@ sealed partial class FileView : DockPanel
             tile.Child=grid;
         } else {
             var line=new DockPanel();
+            if(HomeTiles && index<driveStart) Put(line,Glyph("\uE735",14,"FFD166").Space(4,0,10),Dock.Right);
             Put(line,icon.Space(7,0,9));
             var stack=new StackPanel{VerticalAlignment=VerticalAlignment.Center};
             stack.Children.Add(name);

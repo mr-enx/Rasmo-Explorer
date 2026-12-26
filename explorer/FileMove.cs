@@ -17,6 +17,7 @@ sealed partial class FileView
 {
     Entry moveSource;
     internal bool DraggingOut { get; private set; }
+    internal string DragSourceFolder { get; private set; }
     Popup dragPreview;
     TextBlock dragCaption;
 
@@ -99,6 +100,7 @@ sealed partial class FileView
         if(!CanCutSelection) return false;
 
         var paths=items.Where(IsSelected).Select(f=>f.Path).ToArray();
+        DragSourceFolder=Path.GetDirectoryName(paths[0]);
         DraggingOut=true;
         try {
             SetMoveFolder(-1);
@@ -112,7 +114,7 @@ sealed partial class FileView
             if((effect & DragDropEffects.Move)!=0) Transferred?.Invoke();
         } catch(System.Runtime.InteropServices.ExternalException ex) {
             MessageBox.Show(Window.GetWindow(this),ex.Message,"Drag files",MessageBoxButton.OK,MessageBoxImage.Warning);
-        } finally {DraggingOut=false;HideDragPreview();}
+        } finally {DragSourceFolder=null;DraggingOut=false;HideDragPreview();}
         return true;
     }
 
@@ -128,24 +130,37 @@ sealed partial class FileView
         if(visible.TryGetValue(index,out var tile)) tile.Background=Color("286747");
     }
 
+    int FolderAt(Point pointer,bool excludeSelection) {
+        if(!new Rect(surface.RenderSize).Contains(pointer)) return -1;
+        int hit=-1;
+        if(board) {
+            if(gridLayout==null) return -1;
+            hit=Hit(pointer);
+        } else foreach(var pair in visible) {
+            var tile=pair.Value;
+            if(!new Rect(Canvas.GetLeft(tile),Canvas.GetTop(tile),tile.Width,tile.Height).Contains(pointer)) continue;
+            hit=pair.Key;
+            break;
+        }
+        return hit>=0 && !items[hit].InBin && items[hit].Folder &&
+            (!excludeSelection || !IsSelected(items[hit])) ? hit : -1;
+    }
+
+    internal string DropFolder(DragEventArgs e) {
+        int hit=FolderAt(e.GetPosition(surface),false);
+        SetMoveFolder(hit);
+        return hit<0 ? null : items[hit].Path;
+    }
+    internal void ClearDropFolder()=>SetMoveFolder(-1);
+
     void PreviewFiles(Point pointer) {
         var delta=pointer-pressed;
         if(!dragged && Math.Abs(delta.X)<SystemParameters.MinimumHorizontalDragDistance &&
             Math.Abs(delta.Y)<SystemParameters.MinimumVerticalDragDistance) return;
         dragged=true;
         if(fileMoveOrigin!=null) gridLayout.Rollback(fileMoveOrigin);
-        int hit=-1;
         bool inside=new Rect(surface.RenderSize).Contains(pointer);
-        if(inside) {
-            if(board) hit=Hit(pointer);
-            else foreach(var pair in visible) {
-                var tile=pair.Value;
-                if(!new Rect(Canvas.GetLeft(tile),Canvas.GetTop(tile),tile.Width,tile.Height).Contains(pointer)) continue;
-                hit=pair.Key;
-                break;
-            }
-        }
-        SetMoveFolder(hit>=0 && !items[hit].InBin && items[hit].Folder && !IsSelected(items[hit]) ? hit : -1);
+        SetMoveFolder(FolderAt(pointer,true));
         bool canMove=false;
         if(board) {
             fileMoveOrigin??=gridLayout.Snapshot();

@@ -382,6 +382,7 @@ sealed partial class FileView
     void FinishNote(bool save) {
         if(noteInput==null) return;
         var next=noteInput.Save(selectedMark);
+        if(string.IsNullOrWhiteSpace(next.Text)) next=null;
         noteInput.LayoutUpdated-=OnNoteLayout;
         formatBar.Visibility=Visibility.Collapsed;
         var original=editingOriginal;

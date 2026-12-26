@@ -19,7 +19,6 @@ sealed partial class FileView
     // The board rebuilds its visuals on each grid crossing. Keep the animation alive across redraws.
     BoardMark animatedNote;
     readonly TranslateTransform noteLift=new();
-    readonly TranslateTransform noteMotion=new();
 
     void AnimateLift(bool raised) {
         var animation=new DoubleAnimation(raised?.81*GridStep:0,
@@ -187,11 +186,6 @@ sealed partial class FileView
     void PreviewTransform(Point point) {
         if((point-pointerStart).Length>=SystemParameters.MinimumHorizontalDragDistance) dragged=true;
         var delta=default(Cell).Offset(point-pointerStart,GridStep);
-        if(MovingNote) {
-            var offset=point-pointerStart;
-            noteMotion.X=offset.X-delta.Column*GridStep;
-            noteMotion.Y=offset.Y-delta.Row*GridStep;
-        }
         if(delta==lastOffset) return;
         if(lastOffset!=default) gridLayout.Rollback(originalLayout);
         lastOffset=delta;
@@ -230,7 +224,6 @@ sealed partial class FileView
         if(MovingNote) {
             animatedNote=selectedMark;
             AnimateLift(false);
-            noteMotion.X=noteMotion.Y=0;
             surface.ForceCursor=tool=="Note";
             surface.Cursor=tool==""?null:Cursors.Cross;
         }

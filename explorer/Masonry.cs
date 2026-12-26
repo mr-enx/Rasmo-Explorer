@@ -18,6 +18,15 @@ sealed partial class FileView
     readonly Dictionary<int,double> masonryRatios=new();
     bool masonryPending;
 
+    void UpdateMasonryRatios(Entry[] files,bool preserve) {
+        if(!preserve) {masonryRatios.Clear();return;}
+        var previous=new Dictionary<Entry,double>();
+        foreach(var pair in masonryRatios) previous[items[pair.Key]]=pair.Value;
+        masonryRatios.Clear();
+        for(int i=0;i<files.Length;i++)
+            if(previous.TryGetValue(files[i],out double ratio)) masonryRatios[i]=ratio;
+    }
+
     void LayoutMasonry() {
         double width=Math.Max(100,surface.ActualWidth-MasonryGap);
         columns=Math.Max(1,(int)Math.Round(width/224));

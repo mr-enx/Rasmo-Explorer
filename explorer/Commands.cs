@@ -4,6 +4,7 @@ using System.Linq;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
+using System.Windows.Documents;
 using System.Windows.Input;
 using System.Windows.Media;
 using static Rasmo.Explorer.Ui;
@@ -13,6 +14,8 @@ namespace Rasmo.Explorer;
 sealed partial class Explorer
 {
     readonly StackPanel fileCommands=Row();
+    readonly TextBlock folderBoardStatus=Text("",12).Space(6,0,8);
+    readonly Run folderBoardStatusText=new();
     Button newItem,cutItem,copyItem,pasteItem,renameItem,deleteItem;
     static readonly string[] viewNames={"Extra large icons","Large icons","Medium icons","Small icons","List","Details","Tiles","Content","Board","Masonry"};
     static readonly string[] viewIcons={"\uE91B","\uE8B9","\uF0E2","\uF0E3","\uEA37","\uE8FD","\uECA5","\uE8A4","\uE80A","Masonry"};
@@ -66,13 +69,32 @@ sealed partial class Explorer
             Option("Theme · Light",()=>Appearance.Select("Light"),Appearance.Mode=="Light"),
             Option("Theme · Dark",()=>Appearance.Select("Dark"),Appearance.Mode=="Dark"),
             Line(),
-            Option("File name extensions",()=>{Files.Extensions=!Files.Extensions;Refresh();},Files.Extensions),
-            Option("Hidden items",()=>{Files.ShowHidden=!Files.ShowHidden;Refresh();},Files.ShowHidden),
+            Option("File name extensions",()=>{
+                Files.Extensions=!Files.Extensions;
+                ExplorerPreferences.Save(("ShowExtensions",Files.Extensions?1:0));
+                Refresh();
+            },Files.Extensions),
+            Option("Hidden items",()=>{
+                Files.ShowHidden=!Files.ShowHidden;
+                ExplorerPreferences.Save(("ShowHidden",Files.ShowHidden?1:0));
+                Refresh();
+            },Files.ShowHidden),
             Line(),
             InstallationOption()
         });
         buttons.Add(more);
-        band.Children.Add(tools);
+        Put(band,tools);
+        folderBoardStatus.Visibility=Visibility.Collapsed;
+        folderBoardStatus.HorizontalAlignment=HorizontalAlignment.Left;
+        folderBoardStatus.TextWrapping=TextWrapping.Wrap;
+        var boardLink=new Hyperlink(folderBoardStatusText) {
+            Foreground=Color("77CFFF"),ToolTip="Open Board view",Cursor=Cursors.Hand
+        };
+        boardLink.Click+=(_,_)=>{
+            if(current!=null && current.Mode!=Mode.Board) View(Mode.Board,remember:false);
+        };
+        folderBoardStatus.Inlines.Add(boardLink);
+        band.Children.Add(folderBoardStatus);
         return band;
     }
 
@@ -112,7 +134,19 @@ sealed partial class Explorer
             yield return Option(viewNames[i],()=>View(mode),current.Mode==mode,viewIcons[i]);
         }
     }
-    void View(Mode mode) {SetFileMode();current.ChosenMode=mode;Display(true);RenderPages();}
+    void RememberView(Mode mode) {
+        if(current.Path==Files.Home) {current.HomeMode=mode;return;}
+        current.ChosenMode=mode;
+        ExplorerPreferences.Save(("ViewMode",(int)mode));
+    }
+    void View(Mode mode,bool remember=true) {
+        SetFileMode();
+        if(remember) RememberView(mode);
+        else if(current.Path==Files.Home) current.HomeMode=mode;
+        else current.ChosenMode=mode;
+        Display(true);
+        RenderPages();
+    }
     void ToggleDetails() {
         if(details.Visibility!=Visibility.Visible) {ShowSection(section);return;}
         details.Visibility=Visibility.Collapsed;
@@ -151,6 +185,7 @@ sealed partial class Explorer
     }
     void UpdateSelection() {
         UpdateCommands();
+        UpdateFolderBoardStatus();
         var file=files.Selected;
         status.Text=files.Count+(files.Count==1?" item":" items");
         if(file!=null) status.Text+="    |    1 item selected    "+file.SizeText;

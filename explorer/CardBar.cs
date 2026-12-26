@@ -69,7 +69,7 @@ sealed partial class FileView
         try {
             return System.IO.Path.GetDirectoryName(f.Path)!=null && !f.Path.StartsWith(@"\\") &&
                 new System.IO.DriveInfo(f.Path).DriveType==System.IO.DriveType.Fixed &&
-                !Array.Exists(Files.Pins,p=>Files.Same(p.Path,f.Path));
+                !Array.Exists(Files.DefaultFolders,p=>Files.Same(p.Path,f.Path));
         } catch(ArgumentException) {return false;}
     }
     void ApplyStyle(CardStyle style) {

@@ -23,6 +23,7 @@ sealed partial class Explorer
     readonly StackPanel pagePanel=new(),pageList=new();
     readonly ScrollViewer pageScroll=new(){MaxHeight=360,VerticalScrollBarVisibility=ScrollBarVisibility.Auto};
     List<FolderPage> pages=new();
+    readonly Dictionary<string,bool> boardPageContents=new();
     string boardPage="",pageFolder;
     CancellationTokenSource previews;
     Border documentPreview;
@@ -55,6 +56,7 @@ sealed partial class Explorer
         if(!Files.Same(pageFolder??"",current.Path)) boardPage="";
         pageFolder=current.Path;
         pages=new();
+        boardPageContents.Clear();
         addPageButton.Visibility=Visibility.Collapsed;
         if(pageFolder==Files.Home || pageFolder==Files.PC || pageFolder==Files.Bin) {
             pagePanel.Visibility=Visibility.Visible;
@@ -90,6 +92,7 @@ sealed partial class Explorer
                 writer.Write(json.Serialize(updated));
             });
             pages=updated;
+            boardPageContents.Clear();
             return true;
         } catch(Exception ex) {
             MessageBox.Show(this,ex.Message,"Could not save pages");
@@ -158,6 +161,7 @@ sealed partial class Explorer
     }
 
     void RenderPages() {
+        UpdateFolderBoardStatus();
         previews?.Cancel();
         documentPreview=null;
         if(details.Visibility!=Visibility.Visible || section!=Section.Pages || pages.Count==0) return;
@@ -229,6 +233,39 @@ sealed partial class Explorer
             pageList.Children.Add(row);
             PreviewPage(frame,page,all,previews.Token);
         }
+    }
+
+    void UpdateFolderBoardStatus() {
+        if(entries.Length>0) boardPageContents.Clear();
+        if(current==null || !Files.Same(current.Path,pageFolder) || !Path.IsPathRooted(pageFolder) ||
+            activeDocument!=null || entries.Length>0 || empty!=EmptyFolderMessage) {
+            folderBoardStatus.Visibility=Visibility.Collapsed;
+            return;
+        }
+
+        bool hasDocument=pages.Any(p=>p.Doc);
+        bool hasBoardItems=false;
+        foreach(var page in pages.Where(p=>!p.Doc)) {
+            if(page.Id==boardPage && boardLayout!=null)
+                boardPageContents[page.Id]=boardLayout.Error==null && boardLayout.Marks.Count>0;
+            else if(!boardPageContents.ContainsKey(page.Id)) {
+                var layout=new BoardLayout(pageFolder,Array.Empty<Entry>(),files.BoardColumns,page:page.Id,migrate:false);
+                boardPageContents[page.Id]=layout.Error==null && layout.Marks.Count>0;
+            }
+            hasBoardItems|=boardPageContents[page.Id];
+        }
+
+        if(!hasBoardItems && !hasDocument) {
+            folderBoardStatus.Visibility=Visibility.Collapsed;
+            return;
+        }
+
+        folderBoardStatusText.Text=(hasBoardItems,hasDocument) switch {
+            (true,true)=>"Board items and document",
+            (true,false)=>"Board has items",
+            _=>"Document exists"
+        };
+        folderBoardStatus.Visibility=Visibility.Visible;
     }
 
     async void PreviewPage(Border frame,FolderPage page,Entry[] all,CancellationToken cancel) {

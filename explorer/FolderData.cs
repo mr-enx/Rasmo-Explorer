@@ -40,9 +40,10 @@ static class FolderData
     }
 
     // Migrate once. Retain the originals, but don't attach them to a new folder reusing the old address.
-    internal static string Import(string legacy,string path,bool board=false) {
+    internal static string Import(string legacy,string path,bool board=false,bool migrate=true) {
         Check(path);
         if(File.Exists(path) || !File.Exists(legacy) || File.Exists(legacy+".migrated")) return path;
+        if(!migrate) return legacy;
         try {
             Write(path,output=>{
                 using var input=File.OpenRead(legacy);

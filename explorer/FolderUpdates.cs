@@ -69,7 +69,7 @@ sealed partial class Explorer
             var result=path==Files.Bin ? await ReadBinAsync() : await Task.Run(()=>Files.Read(path,token),token);
             if(token.IsCancellationRequested) return;
             if(DeferUpdate) {RequestUpdate();return;}
-            var emptyMessage=path==Files.Bin?"Recycle Bin is empty.":"This folder is empty.";
+            var emptyMessage=path==Files.Bin?"Recycle Bin is empty.":EmptyFolderMessage;
             if(entries.Length==result.Length && new HashSet<Entry>(entries).SetEquals(result) &&
                 (result.Length!=0 || empty==emptyMessage)) return;
             entries=result;
@@ -84,7 +84,7 @@ sealed partial class Explorer
         } catch(OperationCanceledException) {}
           catch(Exception ex) when(ex is IOException or UnauthorizedAccessException or ArgumentException) {
             if(!token.IsCancellationRequested && path==Files.Bin) {status.Text=ex.Message;return;}
-            if(!token.IsCancellationRequested && entries.Length>0) {
+            if(!token.IsCancellationRequested && (entries.Length>0 || empty==EmptyFolderMessage)) {
                 entries=Array.Empty<Entry>();
                 boardLayout=null;
                 empty="This location is unavailable.";

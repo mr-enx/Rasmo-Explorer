@@ -236,9 +236,13 @@ sealed partial class FileView
                     if(!indices.TryGetValue(path,out var i)) continue;
                     double size=gridLayout.StyleOf(path).Size*step;
                     var bounds=new Rect(World(a),new Size(size,gridLayout.Rows(path)*step));
-                    bool selected=IsSelected(items[i]);
-                    DrawOverviewCard(selected?front:dc,items[i],bounds,2);
+                    var file=items[i];
+                    bool selected=IsSelected(file),cut=IsCut(file);
+                    var layer=selected?front:dc;
+                    if(cut) layer.PushOpacity(CutOpacity);
+                    DrawOverviewCard(layer,file,bounds,2);
                     if(selected) front.DrawRectangle(Color("55459FFF"),new Pen(Color("60CDFF"),1),bounds);
+                    if(cut) layer.Pop();
                 }
                 dc.Pop();
             }
@@ -290,7 +294,7 @@ sealed partial class FileView
             tile.BorderThickness=new Thickness(drop==i?3:highlight?2:.6);
             if(!items[i].Folder && MediaCard.Renders(items[i]))
                 ((FrameworkElement)tile.Child).Margin=new Thickness(-tile.BorderThickness.Left);
-            tile.Opacity=active && drop>=0 ? .42 : items[i].Hidden ? .65 : 1;
+            tile.Opacity=active && drop>=0 ? .42 : TileOpacity(items[i]);
             Panel.SetZIndex(tile,active || tile==previewTile ? int.MaxValue : IsSelected(items[i]) ? int.MaxValue-1 : gridLayout.Layer(path));
             Canvas.SetLeft(tile,x+cell.X*step);
             Canvas.SetTop(tile,y+cell.Y*step);

@@ -58,6 +58,8 @@ sealed partial class FileView
             WindowsMenu(items.Where(IsSelected).Select(f=>f.Path).ToArray());
             return menu;
         }
+        if(file.Folder && Path.GetDirectoryName(file.Path)!=null && owner is Explorer explorer)
+            explorer.AddPinCommand(menu,file.Path);
         if(!file.Folder && Files.Same(Path.GetExtension(file.Path),".iso"))
             Add("Mount ISO","\uE958",()=>DriveTools.Mount((Explorer)owner,file.Path));
         Add("Open with","\uE8E5",()=>ItemShell.OpenWith(hwnd,file.Path),!file.Folder);
@@ -74,7 +76,7 @@ sealed partial class FileView
     }
 
     static bool CanCut(Entry file)=>!file.InBin && Path.GetDirectoryName(file.Path)!=null &&
-        !Array.Exists(Files.Pins,p=>Files.Same(p.Path,file.Path));
+        !Array.Exists(Files.DefaultFolders,p=>Files.Same(p.Path,file.Path));
 
     internal bool CanCutSelection=>Selected!=null?CanCut(Selected):groupSelection.Count>0 && groupSelection.All(CanCut);
     internal bool CanDeleteSelection=>Selected!=null?CanRecycle(Selected):groupSelection.Count>0 && groupSelection.All(CanRecycle);

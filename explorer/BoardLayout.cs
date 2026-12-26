@@ -7,16 +7,17 @@ using System.Windows;
 namespace Rasmo.Explorer;
 
 // Coordinates are signed cell indices, independent of screen size, zoom and pan.
-readonly record struct Cell(int Column, int Row, double FractionX=0, double FractionY=0)
+readonly record struct Cell(int Column, int Row)
 {
-    // Keep integer buckets for the spatial index and the exact point for cursor placement.
-    public double X=>Column+FractionX;
-    public double Y=>Row+FractionY;
-    public static Cell AtPoint(double x,double y) {
-        int col=(int)Math.Floor(x),row=(int)Math.Floor(y);
-        return new(col,row,x-col,y-row);
+    public double X=>Column;
+    public double Y=>Row;
+    public Cell Shifted(int dx,int dy)=>new(Column+dx,Row+dy);
+    // Older layouts stored a fractional offset after each integer anchor.
+    public Cell ReadLegacyOffset(BinaryReader reader) {
+        double fx=reader.ReadDouble(),fy=reader.ReadDouble();
+        if(!(fx>=0 && fx<1 && fy>=0 && fy<1)) throw new InvalidDataException();
+        return default(Cell).Offset(new Vector(X+fx,Y+fy),1);
     }
-    public Cell Shifted(int dx,int dy)=>new(Column+dx,Row+dy,FractionX,FractionY);
     public Cell Offset(Vector delta,double pitch) => Shifted(
         (int)Math.Round(delta.X/pitch,MidpointRounding.AwayFromZero),
         (int)Math.Round(delta.Y/pitch,MidpointRounding.AwayFromZero));
@@ -169,7 +170,7 @@ sealed partial class BoardLayout
     public int Revision {get;private set;}
     public string Error {get;private set;}
 
-    public BoardLayout(string folder,Entry[] all,int columns,string storage=null,string page="") {
+    public BoardLayout(string folder,Entry[] all,int columns,string storage=null,string page="",bool migrate=true) {
         entries=all;initialColumns=columns;
         portable=storage==null && folder!=Files.Home && folder!=Files.PC && Path.IsPathRooted(folder);
         legacy=Path.Combine(storage??Path.Combine(FolderData.Root,"Boards"),FolderData.Hash(folder)+page+".grid");
@@ -177,7 +178,7 @@ sealed partial class BoardLayout
         var paths=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach(var f in all) paths.Add(f.Path);
         try {
-            var source=portable?FolderData.Import(legacy,file,true):file;
+            var source=portable?FolderData.Import(legacy,file,true,migrate):file;
             if(File.Exists(source)) {
                 using var reader=new BinaryReader(File.Open(source,FileMode.Open,FileAccess.Read,FileShare.Read|FileShare.Delete));
                 int version=reader.ReadInt32();
@@ -190,16 +191,12 @@ sealed partial class BoardLayout
                 for(int i=0;i<count;i++) {
                     string path=Resolve(reader.ReadString());
                     var cell=new Cell(reader.ReadInt32(),reader.ReadInt32());
-                    if(version>=5) {
-                        double fx=reader.ReadDouble(),fy=reader.ReadDouble();
-                        if(!(fx>=0 && fx<1 && fy>=0 && fy<1)) throw new InvalidDataException();
-                        cell=new Cell(cell.Column,cell.Row,fx,fy);
-                    }
+                    if(version>=5) cell=cell.ReadLegacyOffset(reader);
                     if(version==1) cell=new Cell(cell.Column*Span,cell.Row*Span);
                     var style=version>=3 ? new CardStyle(reader.ReadInt32(),reader.ReadInt32()) : CardStyle.Default;
-                    if(paths.Contains(path) && !positions.ContainsKey(path) && !occupied.ContainsKey(cell)) {
+                    if(paths.Contains(path) && !positions.ContainsKey(path)) {
                         if(style.Valid) styles[path]=style;
-                        Place(path,cell);
+                        if(!occupied.ContainsKey(cell)) Place(path,cell);
                     }
                 }
                 if(version>=4) {
@@ -207,11 +204,7 @@ sealed partial class BoardLayout
                     for(int i=0;i<marks;i++) {
                         var m=new BoardMark(reader.ReadString(),new(reader.ReadInt32(),reader.ReadInt32()),
                             reader.ReadInt32(),reader.ReadInt32(),reader.ReadString(),Resolve(reader.ReadString()));
-                        if(version>=11 && m.Kind=="Note") {
-                            double fx=reader.ReadDouble(),fy=reader.ReadDouble();
-                            if(!(fx>=0 && fx<1 && fy>=0 && fy<1)) throw new InvalidDataException();
-                            m=m with {Start=new Cell(m.Start.Column,m.Start.Row,fx,fy)};
-                        }
+                        if(version>=11 && m.Kind=="Note") m=m with {Start=m.Start.ReadLegacyOffset(reader)};
                         if(version>=10 && m.Kind=="Arrow") {
                             int tint=reader.ReadByte(),weight=reader.ReadByte();
                             if(tint>=BoardMark.ArrowColors.Length || weight>=BoardMark.ArrowWidths.Length) throw new InvalidDataException();
@@ -345,21 +338,20 @@ sealed partial class BoardLayout
             if(portable) FolderData.Prepare(file);
             else Directory.CreateDirectory(Path.GetDirectoryName(file));
             using(var writer=new BinaryWriter(File.Open(temporary,FileMode.CreateNew,FileAccess.Write,FileShare.None))) {
-                bool exactNotes=Marks.Any(m=>m.Kind=="Note" && (m.Start.FractionX!=0 || m.Start.FractionY!=0));
-                bool arrows=exactNotes || Marks.Any(m=>m.Kind=="Arrow" && (m.ArrowTint!=0 || m.ArrowWeight!=0));
+                bool arrows=Marks.Any(m=>m.Kind=="Arrow" && (m.ArrowTint!=0 || m.ArrowWeight!=0));
                 bool frames=arrows || Marks.Any(m=>m.Kind=="Frame" && (m.FrameTint!=0 || m.Style!=NoteStyle.Tinted));
                 bool formatted=frames || Marks.Any(m=>m.Formatting.Length>0);
                 bool notes=Marks.Any(m=>m.Kind=="Note");
-                bool precise=frames || notes || positions.Values.Any(c=>c.FractionX!=0 || c.FractionY!=0);
-                writer.Write((portable?10:0)+(exactNotes?11:arrows?10:frames?9:formatted?8:notes?7:precise?5:4));
+                writer.Write((portable?10:0)+(arrows?10:frames?9:formatted?8:notes?7:4));
                 writer.Write(positions.Count);
                 foreach(var key in System.Linq.Enumerable.OrderBy(positions.Keys,k=>k==path?int.MaxValue:layers[k])) {
                     writer.Write(Updated(key));
                     writer.Write(positions[key].Column);
                     writer.Write(positions[key].Row);
-                    if(precise) {
-                        writer.Write(positions[key].FractionX);
-                        writer.Write(positions[key].FractionY);
+                    // Versions 5 and later reserve two doubles for card offsets.
+                    if(formatted || notes) {
+                        writer.Write(0d);
+                        writer.Write(0d);
                     }
                     var style=StyleOf(key);
                     writer.Write(style.Size);
@@ -371,10 +363,6 @@ sealed partial class BoardLayout
                     writer.Write(m.Width); writer.Write(m.Height);
                     writer.Write(m.Kind is "Line" or "Arrow"?Updated(m.Text):m.Text);
                     writer.Write(Updated(m.End));
-                    if(exactNotes && m.Kind=="Note") {
-                        writer.Write(m.Start.FractionX);
-                        writer.Write(m.Start.FractionY);
-                    }
                     if(arrows && m.Kind=="Arrow") {
                         writer.Write((byte)m.ArrowTint);
                         writer.Write((byte)m.ArrowWeight);

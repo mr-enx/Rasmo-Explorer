@@ -20,6 +20,7 @@ namespace Rasmo.Explorer;
 
 sealed partial class Explorer : Window
 {
+    const string EmptyFolderMessage="This folder is empty.";
     [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr hwnd,int flag,ref int value,int size);
     [DllImport("user32.dll")] static extern bool SetProcessDpiAwarenessContext(IntPtr context);
     [STAThread]
@@ -42,8 +43,8 @@ sealed partial class Explorer : Window
 
     sealed class Tab {
         public string Path;
-        public Mode? ChosenMode;
-        public Mode Mode => ChosenMode ?? (Path==Files.PC || Path==Files.Home ? Mode.Tiles : Mode.Details);
+        public Mode? ChosenMode,HomeMode;
+        public Mode Mode => Path==Files.Home ? HomeMode??Mode.Tiles : ChosenMode??(Path==Files.PC ? Mode.Tiles : Mode.Details);
         public Stack<string> Back=new(),Forward=new();
         public string Filter="";
         public int Sort=Files.ModifiedSort;
@@ -123,10 +124,11 @@ sealed partial class Explorer : Window
         files.OpenInTab=p=>NewTab(p,activate:false);
         files.Transferred=Refresh;
         files.Sort=n=>SetSort(n);
-        files.ViewChanged=mode=>{current.ChosenMode=mode;UpdateSelection();RenderPages();};
+        files.ViewChanged=mode=>{RememberView(mode);UpdateSelection();RenderPages();};
         files.Changed=UpdateSelection;
         Closing+=(_,_)=>files.FinishHistory();
         InitUpdates();
+        Closed+=(_,_)=>sidebarLoad?.Cancel();
         InitDrop();
         PreviewKeyDown+=Keys;
         MouseDown+=(_,e)=>{
@@ -134,14 +136,14 @@ sealed partial class Explorer : Window
             if(e.ChangedButton==MouseButton.XButton2) History(true);
         };
         Loaded+=async (_,_)=>{
-            if(initialTab==null) NewTab(start??Files.Pins[0].Path);
+            if(initialTab==null) NewTab(start??Files.DefaultFolders[0].Path);
             else {
                 tabs.Add(initialTab);
                 Switch(initialTab);
                 initialTab=null;
             }
-            if(startMasonry) View(Mode.Masonry);
-            else if(startOnBoard) View(Mode.Board);
+            if(startMasonry) View(Mode.Masonry,remember:false);
+            else if(startOnBoard) View(Mode.Board,remember:false);
             _ = Dispatcher.InvokeAsync(WarmBin,System.Windows.Threading.DispatcherPriority.ApplicationIdle);
             drives=await Task.Run(Files.Drives);
             Sidebar();
@@ -199,6 +201,7 @@ sealed partial class Explorer : Window
             bar.Children.Add(select);
             var resting=Color(tab==current?"272727":"202020");
             var bg=new Border{Child=bar,Background=resting,CornerRadius=new CornerRadius(8,8,0,0)};
+            EnableLocationDrop(bg,tab.Path,()=>{if(tab!=current && tabs.Contains(tab)) Switch(tab);});
             bg.MouseEnter+=(_,_)=>bg.Background=Color("2D2D2D");
             bg.MouseLeave+=(_,_)=>bg.Background=resting;
             tabStrip.Children.Add(bg);
@@ -211,6 +214,46 @@ sealed partial class Explorer : Window
         Files.PC=>Glyph("\uE7F8",16,"7ACFFF"),
         _=>Icon(new Entry(path,"",true,""),16)
     };
+
+    Button pinButton;
+    static string PinLabel(bool pinned)=>pinned?"Unpin from Home":"Pin to Home";
+    static string PinIcon(bool pinned)=>pinned?"\uE735":"\uE734";
+
+    void UpdatePinButton() {
+        var path=current.Path.TrimEnd('\\');
+        bool available=Path.IsPathRooted(path) && !string.IsNullOrEmpty(Path.GetDirectoryName(path));
+        pinButton.Visibility=available?Visibility.Visible:Visibility.Collapsed;
+        if(!available) return;
+        bool pinned=Files.IsPinned(path);
+        pinButton.Content=Glyph(PinIcon(pinned),16,pinned?"FFD166":"DFDFDF");
+        pinButton.ToolTip=PinLabel(pinned);
+    }
+    internal void AddPinCommand(AppMenu menu,string path) {
+        bool pinned=Files.IsPinned(path);
+        menu.AddCommand(PinLabel(pinned),PinIcon(pinned),()=>SetPin(path,!pinned));
+    }
+    void PinMenu(Button button,string path) {
+        var menu=new AppMenu();
+        AddPinCommand(menu,path);
+        button.ContextMenu=menu;
+    }
+    void SetPin(string path,bool pinned) {
+        try {Files.SetPinned(path,pinned);}
+        catch(Exception ex) {
+            MessageBox.Show(this,ex.Message,"Pinned folders",MessageBoxButton.OK,MessageBoxImage.Warning);
+            return;
+        }
+        RefreshPins();
+    }
+    static void RefreshPins() {
+        foreach(var window in Application.Current.Windows.OfType<Explorer>().Where(w=>w.current!=null).ToArray()) {
+            if(window.current.Path==Files.Home) window.LoadPath();
+            else {
+                window.UpdatePinButton();
+                window.Sidebar();
+            }
+        }
+    }
 
     UIElement Navigation() {
         var band=new DockPanel{Height=48,Background=Color("2C2C2C")};
@@ -234,6 +277,12 @@ sealed partial class Explorer : Window
         };
         find.Children.Add(overlay);
         Put(band,Box(find,"383838",5).Space(8,8,12,8),Dock.Right);
+        pinButton=Btn(null,()=>{
+            var path=current.Path.TrimEnd('\\');
+            SetPin(path,!Files.IsPinned(path));
+        },null,34);
+        Put(band,pinButton,Dock.Right);
+        Activated+=(_,_)=>{if(current!=null && Files.ReloadPins()) RefreshPins();};
         var location=new Grid{Height=32,ClipToBounds=true};
         location.Children.Add(crumbs.Space(4,0,4));
         location.Children.Add(address.Space(6));
@@ -297,11 +346,52 @@ sealed partial class Explorer : Window
         }
     }
 
+    readonly HashSet<string> expandedDrives=new(StringComparer.OrdinalIgnoreCase);
+    CancellationTokenSource sidebarLoad;
+
+    async void LoadDriveChildren(string path,StackPanel panel,CancellationToken token) {
+        var message=Text("Loading�",12,"AAAAAA").Space(48,6,0,6);
+        panel.Children.Add(message);
+        try {
+            var children=await Task.Run(()=>{
+                var list=Files.Read(path,token);
+                Files.Sort(list,0,false);
+                return list;
+            },token);
+            if(token.IsCancellationRequested) return;
+            if(children.Length==0) {message.Text="Empty drive";return;}
+            panel.Children.Clear();
+            foreach(var child in children) {
+                if(token.IsCancellationRequested) return;
+                var line=new DockPanel();
+                Put(line,Icon(child,16).Space(48,0,8));
+                line.Children.Add(Text(child.Name));
+                var button=Btn(line,()=>files.OpenEntry(child),child.Path);
+                button.HorizontalContentAlignment=HorizontalAlignment.Stretch;
+                if(child.Folder) {
+                    PinMenu(button,child.Path);
+                    EnableLocationDrop(button,child.Path,()=>{if(!Files.Same(current.Path,child.Path)) Navigate(child.Path);});
+                    if(Files.Same(current.Path,child.Path)) button.Background=Color("333333");
+                }
+                panel.Children.Add(button);
+                if(panel.Children.Count%50==0) await System.Windows.Threading.Dispatcher.Yield();
+            }
+        } catch(OperationCanceledException) {}
+          catch(Exception ex) when(ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) {
+            message.Text="Drive unavailable";
+            message.ToolTip=ex.Message;
+        }
+    }
+
     void Sidebar() {
+        sidebarLoad?.Cancel();
+        sidebarLoad?.Dispose();
+        sidebarLoad=new();
         nav.Children.Clear();
         nav.Margin=new Thickness(6,9,6,0);
         Button SidebarLink(FrameworkElement content,string path,string tip=null) {
             var button=Btn(content,()=>Navigate(path),tip);
+            EnableLocationDrop(button,path,()=>{if(!Files.Same(current.Path,path)) Navigate(path);});
             button.PreviewMouseDown+=(_,e)=>{
                 if(e.ChangedButton!=MouseButton.Middle) return;
                 e.Handled=true;
@@ -309,12 +399,13 @@ sealed partial class Explorer : Window
             };
             return button;
         }
-        void Link(string path,string name,int indent,bool pinned=false) {
+        void Link(string path,string name,int indent,bool pinned=false,bool drive=false) {
             var line=new DockPanel();
             Put(line,LocationIcon(path).Space(indent,0,10));
-            if(pinned) Put(line,Glyph("\uE718",11,"AAAAAA").Space(4,0,6),Dock.Right);
+            if(pinned) Put(line,Glyph(PinIcon(true),12,"FFD166").Space(4,0,6),Dock.Right);
             line.Children.Add(Text(name));
             var b=SidebarLink(line,path,path);
+            if(pinned) PinMenu(b,path);
             if(path.Length==3 && path[1]==':') b.PreviewMouseRightButtonUp+=(_,e)=>{
                 e.Handled=true;
                 var options=DriveTools.Menu(this,path,()=>Navigate(path));
@@ -324,7 +415,20 @@ sealed partial class Explorer : Window
             b.Cursor=Cursors.Hand;
             b.HorizontalContentAlignment=HorizontalAlignment.Stretch;
             if(Files.Same(current.Path,path)) b.Background=Color("333333");
-            nav.Children.Add(b);
+            if(!drive) {nav.Children.Add(b);return;}
+            bool expanded=expandedDrives.Contains(path);
+            var row=new DockPanel();
+            Put(row,Btn(Glyph(expanded?"\uE70D":"\uE76C",10),()=>{
+                if(!expandedDrives.Add(path)) expandedDrives.Remove(path);
+                Sidebar();
+            },expanded?"Collapse drive":"Expand drive",24).Space(10));
+            row.Children.Add(b);
+            nav.Children.Add(row);
+            if(expanded) {
+                var children=new StackPanel();
+                nav.Children.Add(children);
+                LoadDriveChildren(path,children,sidebarLoad.Token);
+            }
         }
         Link(Files.Home,"Home",18);
         Link(Files.Bin,Files.Bin,18);
@@ -339,11 +443,16 @@ sealed partial class Explorer : Window
         pc.Children.Add(computer);
         if(current.Path==Files.PC) pc.Background=Color("333333");
         nav.Children.Add(pc);
-        if(drivesOpen) foreach(var drive in drives) Link(drive.Path,drive.Name,34);
+        if(drivesOpen) foreach(var drive in drives) Link(drive.Path,drive.Name,0,drive:true);
     }
 
     void NewTab(string path,bool activate=true) {
         var tab=new Tab{Path=path};
+        var view=ExplorerPreferences.Read("ViewMode");
+        if(view is int mode && Enum.IsDefined(typeof(Mode),mode)) tab.ChosenMode=(Mode)mode;
+        var sort=ExplorerPreferences.Read("SortField");
+        if(sort is int field && field>=0 && field<FileView.Fields.Length) tab.Sort=field;
+        tab.Desc=ExplorerPreferences.Read("SortDescending")!=0;
         tabs.Add(tab);
         if(activate) Switch(tab);
         else Tabs();
@@ -377,8 +486,8 @@ sealed partial class Explorer : Window
         current.Filter="";
         LoadPath();
     }
-    void Refresh()=>LoadPath();
-    async void LoadPath() {
+    void Refresh()=>LoadPath(preserve:true);
+    async void LoadPath(bool preserve=false) {
         SetFileMode();
         LoadPages();
         loading?.Cancel();
@@ -397,34 +506,41 @@ sealed partial class Explorer : Window
         up.IsEnabled=Files.Parent(path)!=null;
         Tabs();
         Sidebar();
+        UpdatePinButton();
         Breadcrumbs();
-        boardLayout=null;
+        if(!preserve) boardLayout=null;
         if(path==Files.Bin) {
-            await LoadBinAsync(token);
+            await LoadBinAsync(token,preserve);
             return;
         }
-        entries=Array.Empty<Entry>();
-        empty="Working on it…";
-        Display();
+        if(!preserve) {
+            entries=Array.Empty<Entry>();
+            empty="Working on it…";
+            Display();
+        }
         try {
             var result=await Task.Run(()=>Files.Read(path,token),token);
             if(token.IsCancellationRequested) return;
             entries=result;
             if(path==Files.PC) {drives=result;Sidebar();}
-            empty="This folder is empty.";
+            empty=EmptyFolderMessage;
         } catch(OperationCanceledException) {return;}
           catch(Exception ex) when(ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) {
             if(token.IsCancellationRequested) return;
+            entries=Array.Empty<Entry>();
             empty=ex is UnauthorizedAccessException ? "Access to this folder is denied." : "This location is unavailable.";
         }
         initialRead=false;
-        Display();
+        boardLayout=null;
+        if(preserve) files.RefreshVisible(()=>Display(true));
+        else Display();
         RenderPages();
         UpdateSelection();
     }
     void SetSort(int field,bool? desc=null) {
         current.Desc=desc??(field==current.Sort && !current.Desc);
         current.Sort=field;
+        ExplorerPreferences.Save(("SortField",current.Sort),("SortDescending",current.Desc?1:0));
         Display(true);
     }
     void Display(bool preserve=false) {
@@ -432,7 +548,7 @@ sealed partial class Explorer : Window
         Files.Sort(sorted,current.Sort,current.Desc);
         if(current.Path==Files.Home)
             sorted=sorted.OrderBy(f=>Files.Pins.Contains(f) ? 0 : 1).ToArray();
-        if(current.Mode==Mode.Board && (sorted.Length>0 || empty=="This folder is empty." || empty=="Recycle Bin is empty.") && (boardLayout==null || !boardLayout.Saved))
+        if(current.Mode==Mode.Board && (sorted.Length>0 || empty==EmptyFolderMessage || empty=="Recycle Bin is empty.") && (boardLayout==null || !boardLayout.Saved))
             boardLayout=new BoardLayout(current.Path,sorted,files.BoardColumns,page:boardPage);
         var filtered=current.Mode==Mode.Board ? sorted : sorted.Where(f=>(f.OriginalName??f.Name).IndexOf(current.Filter,StringComparison.CurrentCultureIgnoreCase)>=0).ToArray();
         files.Show(filtered,current.Mode,current.Sort,current.Desc,entries.Length>0?"No items match your search.":empty,preserve,

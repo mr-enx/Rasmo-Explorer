@@ -20,7 +20,7 @@ sealed partial class FileView
             if((board && gridLayout==null) || surface.IsMouseCaptured || e.OriginalSource!=surface) return;
             var point=e.GetPosition(surface);
             if(board && Hit(point)>=0) return;
-            var menu=create(board ? CursorPosition(point) : default);
+            var menu=create(board ? Snap(point) : default);
             if(menu==null) return;
             e.Handled=true;
             Select(null);
@@ -29,7 +29,6 @@ sealed partial class FileView
             menu.IsOpen=true;
         };
     }
-    Cell CursorPosition(Point point)=>Cell.AtPoint((point.X-x)/GridStep,(point.Y-y)/GridStep);
     internal void SelectAdded(string path) {
         if(indices.TryGetValue(path,out var i)) Select(items[i]);
     }
@@ -58,6 +57,10 @@ sealed partial class Explorer
     }
     void UpdatePaste() {
         clipboardReady=HasPasteData();
+        try {
+            var data=Clipboard.GetDataObject();
+            files.UpdateCutPaths(IsMoveClipboard(data)?data.GetData(DataFormats.FileDrop) as string[]:null);
+        } catch(ExternalException) {}
         UpdateCommands();
     }
     [DllImport("user32.dll")]
@@ -69,26 +72,73 @@ sealed partial class Explorer
         if(message==0x031D) Dispatcher.InvokeAsync(UpdatePaste);
         return IntPtr.Zero;
     }
-    bool AcceptsDrop=>CanAddItems && !files.DraggingOut;
+    readonly System.Windows.Threading.DispatcherTimer hoverTimer=new(){Interval=TimeSpan.FromMilliseconds(450)};
+    FrameworkElement hoverTarget;
+    Action hoverAction;
+
+    void CancelHover() {
+        hoverTimer.Stop();
+        hoverTarget=null;
+        hoverAction=null;
+    }
+
+    void EnableLocationDrop(FrameworkElement element,string path,Action open) {
+        element.AllowDrop=true;
+        void Handle(object sender,DragEventArgs e) {
+            if(!e.Data.GetDataPresent(DataFormats.FileDrop)) return;
+            if(e.RoutedEvent!=DragDrop.PreviewDropEvent && hoverTarget!=element) {
+                CancelHover();
+                hoverTarget=element;
+                hoverAction=open;
+                hoverTimer.Start();
+            }
+            HandleFileDrop(e,path,false);
+        }
+        element.PreviewDragEnter+=Handle;
+        element.PreviewDragOver+=Handle;
+        element.PreviewDrop+=Handle;
+        element.PreviewDragLeave+=(_,_)=>{if(hoverTarget==element) CancelHover();};
+    }
+
+    void HandleFileDrop(DragEventArgs e,string folder,bool background) {
+        bool dropping=e.RoutedEvent==DragDrop.PreviewDropEvent;
+        if(dropping) CancelHover();
+        e.Handled=true;
+        e.Effects=DragDropEffects.None;
+        if(copying || folder==null || folder is Files.Home or Files.PC or Files.Bin ||
+            Files.Same(files.DragSourceFolder,folder) || !e.AllowedEffects.HasFlag(DragDropEffects.Copy) ||
+            !e.Data.GetDataPresent(DataFormats.FileDrop)) return;
+        e.Effects=DragDropEffects.Copy;
+        if(!dropping) return;
+        if(e.Data.GetData(DataFormats.FileDrop) is not string[] sources || sources.Length==0) {
+            e.Effects=DragDropEffects.None;
+            return;
+        }
+        var origin=background && current.Mode==Mode.Board ? files.DropPosition(false) : default;
+        CopyToBoard(sources,null,origin,destination:background ? null : folder);
+    }
+
     internal bool CanAddItems=>activeDocument==null && !copying && current!=null && (current.Mode!=Mode.Board || boardLayout!=null) &&
         current.Path!=Files.Home && current.Path!=Files.PC && current.Path!=Files.Bin;
     void InitDrop() {
         files.InitBackgroundMenu(BackgroundMenu);
         files.AllowDrop=true;
-        files.PreviewDragOver+=(_,e)=>{
-            e.Effects=AcceptsDrop && e.AllowedEffects.HasFlag(DragDropEffects.Copy) && e.Data.GetDataPresent(DataFormats.FileDrop)
-                ? DragDropEffects.Copy:DragDropEffects.None;
-            e.Handled=true;
+        hoverTimer.Tick+=(_,_)=>{
+            var open=hoverTarget?.IsVisible==true ? hoverAction : null;
+            CancelHover();
+            open?.Invoke();
         };
-        files.PreviewDrop+=(_,e)=>{
-            e.Handled=true;
-            e.Effects=DragDropEffects.None;
-            if(!AcceptsDrop || !e.AllowedEffects.HasFlag(DragDropEffects.Copy)) return;
-            if(e.Data.GetData(DataFormats.FileDrop) is string[] sources) {
-                e.Effects=DragDropEffects.Copy;
-                CopyToBoard(sources,null,current.Mode==Mode.Board ? files.DropPosition(false) : default);
-            }
-        };
+        Closed+=(_,_)=>CancelHover();
+        void Handle(object sender,DragEventArgs e) {
+            CancelHover();
+            var folder=e.Data.GetDataPresent(DataFormats.FileDrop) ? files.DropFolder(e) : null;
+            if(e.RoutedEvent==DragDrop.PreviewDropEvent) files.ClearDropFolder();
+            HandleFileDrop(e,folder ?? (CanAddItems ? current.Path : null),folder==null);
+        }
+        files.PreviewDragEnter+=Handle;
+        files.PreviewDragOver+=Handle;
+        files.PreviewDragLeave+=(_,_)=>files.ClearDropFolder();
+        files.PreviewDrop+=Handle;
         SourceInitialized+=(_,_)=>{
             var hwnd=new System.Windows.Interop.WindowInteropHelper(this).Handle;
             System.Windows.Interop.HwndSource.FromHwnd(hwnd).AddHook(ClipboardMessage);
@@ -172,6 +222,10 @@ sealed partial class Explorer
 
     [DllImport("user32.dll")]
     static extern uint GetClipboardSequenceNumber();
+    static bool IsMoveClipboard(IDataObject data) {
+        var effect=data?.GetData("Preferred DropEffect") as MemoryStream;
+        return effect?.Length>=4 && BitConverter.ToInt32(effect.ToArray(),0)==(int)DragDropEffects.Move;
+    }
     internal bool CanPasteHere=>CanAddItems && HasPasteData();
     internal void Duplicate(string[] paths) {
         if(CanAddItems && paths.Length>0)
@@ -196,8 +250,7 @@ sealed partial class Explorer
                 picture=Clipboard.GetImage();
                 if(picture!=null) picture.Freeze();
             }
-            var effect=clipboard?.GetData("Preferred DropEffect") as MemoryStream;
-            bool move=sources.Length>0 && effect?.Length>=4 && BitConverter.ToInt32(effect.ToArray(),0)==(int)DragDropEffects.Move;
+            bool move=sources.Length>0 && IsMoveClipboard(clipboard);
             if(sources.Length>0 || picture!=null) CopyToBoard(sources,picture,origin,move,at.HasValue,marks);
             else if(marks!=null) files.PasteBoardMarks(marks,origin);
         } catch(Exception ex) when(ex is ExternalException or InvalidOperationException) {
@@ -205,31 +258,15 @@ sealed partial class Explorer
         }
     }
 
-    internal static string CopyOne(string folder,string source,BitmapSource image=null) {
-        bool directory=source!=null && (File.GetAttributes(source)&FileAttributes.Directory)!=0;
-        if(directory) {
-            source=Path.GetFullPath(source).TrimEnd(Path.DirectorySeparatorChar);
-            var destination=Path.GetFullPath(folder).TrimEnd(Path.DirectorySeparatorChar)+"\\";
-            if(destination.StartsWith(source+"\\",StringComparison.OrdinalIgnoreCase))
-                throw new IOException("A folder cannot be copied into itself.");
-            if(source.Length<=2) throw new IOException("Choose a folder inside the drive.");
-        }
-        string name=source==null?"Clipboard.png":Path.GetFileName(source);
+    static string SaveClipboardImage(string folder,BitmapSource image) {
         for(int i=1;i<=10000;i++) {
-            var target=Path.Combine(folder,i==1?name:directory?$"{name} ({i})":$"{Path.GetFileNameWithoutExtension(name)} ({i}){Path.GetExtension(name)}");
-            if(File.Exists(target) || Directory.Exists(target)) continue;
-            if(directory) {
-                Microsoft.VisualBasic.FileIO.FileSystem.CopyDirectory(source,target,false);
-                return target;
-            }
+            var target=Path.Combine(folder,i==1?"Clipboard.png":$"Clipboard ({i}).png");
+            if(Directory.Exists(target)) continue;
             try {
-                if(source!=null) File.Copy(source,target,false);
-                else {
-                    var encoder=new PngBitmapEncoder();
-                    encoder.Frames.Add(BitmapFrame.Create(image));
-                    using var output=new FileStream(target,FileMode.CreateNew,FileAccess.Write);
-                    encoder.Save(output);
-                }
+                var encoder=new PngBitmapEncoder();
+                encoder.Frames.Add(BitmapFrame.Create(image));
+                using var output=new FileStream(target,FileMode.CreateNew,FileAccess.Write);
+                encoder.Save(output);
                 return target;
             } catch(IOException ex) when((ex.HResult&65535) is 80 or 183) {}
         }
@@ -237,32 +274,26 @@ sealed partial class Explorer
     }
 
     internal static string MoveOne(string folder,string source) {
-        var target=Path.Combine(folder,Path.GetFileName(source));
-        if(Directory.Exists(source)) Directory.Move(source,target);
-        else File.Move(source,target);
+        source=Files.TransferPath(source);
+        var target=Path.Combine(Files.TransferPath(folder),Path.GetFileName(source.TrimEnd('\\')));
+        PathMove.Move(source,target);
         return target;
     }
 
-    async void CopyToBoard(string[] sources,BitmapSource picture,Cell origin,bool move=false,bool atCursor=false,BoardMark[] boardMarks=null) {
+    async void CopyToBoard(string[] sources,BitmapSource picture,Cell origin,bool move=false,bool atCursor=false,BoardMark[] boardMarks=null,string destination=null) {
         var tab=current;
-        var folder=current.Path;
+        var folder=destination??current.Path;
         uint sequence=move?GetClipboardSequenceNumber():0;
         var completed=new List<string>();
         var movedFrom=new List<string>();
         var failures=new List<string>();
-        bool onBoard=current.Mode==Mode.Board;
+        bool onBoard=destination==null && current.Mode==Mode.Board;
         copying=true;
         UpdateCommands();
-        status.Text=(move?"Moving to ":"Copying to ")+Files.Label(folder)+"…";
         try {
-            await Task.Run(()=>{
-                foreach(string source in picture==null?sources:new string[]{null}) {
-                    try {completed.Add(move?MoveOne(folder,source):CopyOne(folder,source,picture));if(move) movedFrom.Add(source);}
-                    catch(Exception ex) when(ex is IOException or UnauthorizedAccessException or NotSupportedException or ArgumentException or ExternalException) {
-                        failures.Add(Path.GetFileName(source)+"  "+ex.Message);
-                    }
-                }
-            });
+            if(picture!=null) completed.Add(await Task.Run(()=>SaveClipboardImage(folder,picture)));
+            else await ShellTransfer.Run(new System.Windows.Interop.WindowInteropHelper(this).Handle,
+                folder,sources,move,completed,movedFrom,failures);
             if(completed.Count>0) {
                 if(move) files.RecordMove(movedFrom.ToArray(),completed.ToArray());
                 else files.RecordCreation(completed.ToArray());
@@ -272,7 +303,7 @@ sealed partial class Explorer
             }
             if(failures.Count>0 && Files.Same(current.Path,folder)) Refresh();
             else if(completed.Count>0) {
-                bool pasteMarks=onBoard && boardMarks?.Length>0 && current==tab;
+                bool pasteMarks=completed.Count==sources.Length && onBoard && boardMarks?.Length>0 && current==tab;
                 await ShowAdded(folder,completed,onBoard ? origin : null,atCursor || pasteMarks);
                 if(pasteMarks && current==tab && Files.Same(current.Path,folder)) {
                     var mapping=new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);

@@ -117,7 +117,7 @@ sealed partial class FileView
         overlays.Children.Add(draft);
         DrawFrame(p);
     }
-    Cell CenteredNoteStart(Point point,int size)=>CursorPosition(point).Shifted(-size/2,-size/2);
+    Cell CenteredNoteStart(Point point,int size)=>Snap(point).Shifted(-size/2,-size/2);
     Rect FrameArea(Point p) {
         var start=frameStart.Value;
         var end=Snap(p);
@@ -227,8 +227,6 @@ sealed partial class FileView
         if(!area.IntersectsWith(new Rect(surface.RenderSize))) return;
         if(note && DetailLevel<2) {
             var preview=new NoteLines(mark,Zoom,mark==foundNote || IsMarkSelected(mark));
-            if(MovingNote && (mark==selectedMark || (MovingGroup && groupAreas.Contains(mark.End))) && validPreview)
-                preview.RenderTransform=noteMotion;
             preview.Cursor=Cursors.SizeAll;
             preview.ToolTip=mark.Text;
             AddMarkVisual(preview,mark,area);
@@ -254,7 +252,6 @@ sealed partial class FileView
                 host.Children.Add(outline);
             }
             bool held=MovingNote && (mark==selectedMark || (MovingGroup && groupAreas.Contains(mark.End))) && validPreview;
-            if(held) visual.RenderTransform=noteMotion;
             if(mark.Style==NoteStyle.Solid) {
                 var shadow=new Border {
                     Background=Color("546F89"),Opacity=.14,IsHitTestVisible=false,
@@ -263,7 +260,7 @@ sealed partial class FileView
                 };
                 var bounds=area;
                 bounds.Offset(0,GridStep*.34);
-                if(held) shadow.RenderTransform=new TransformGroup{Children={noteMotion,noteLift}};
+                if(held) shadow.RenderTransform=noteLift;
                 else if(!MovingNote && mark==animatedNote) shadow.RenderTransform=noteLift;
                 Bounds(shadow,bounds);
                 overlays.Children.Add(shadow);

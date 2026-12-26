@@ -73,12 +73,14 @@ sealed partial class Explorer
         }
     }
 
-    async Task LoadBinAsync(CancellationToken token) {
+    async Task LoadBinAsync(CancellationToken token,bool preserveView) {
         bool joining=binScan!=null;
         var snapshot=binExtensions==Files.Extensions?binSnapshot:null;
-        entries=snapshot??(current.Mode==Mode.Board?null:binPreview)??Array.Empty<Entry>();
-        empty=snapshot==null?"Working on it…":"Recycle Bin is empty.";
-        Display();
+        if(!preserveView) {
+            entries=snapshot??(current.Mode==Mode.Board?null:binPreview)??Array.Empty<Entry>();
+            empty=snapshot==null?"Working on it…":"Recycle Bin is empty.";
+            Display();
+        }
         RenderPages();
         UpdateSelection();
         try {
@@ -90,7 +92,7 @@ sealed partial class Explorer
             if(joining) RequestUpdate();
             if(DeferUpdate) {RequestUpdate();return;}
             if(snapshot!=null && entries.Length==result.Length && new HashSet<Entry>(entries).SetEquals(result)) return;
-            bool preserve=entries.Length>0;
+            bool preserve=preserveView || entries.Length>0;
             entries=result;
             empty="Recycle Bin is empty.";
             boardLayout=null;

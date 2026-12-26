@@ -58,8 +58,8 @@ sealed partial class FileView
     static extern bool GetFileInformationByHandle(SafeFileHandle handle,[Out] uint[] info);
     [DllImport("kernel32.dll",CharSet=CharSet.Unicode)]
     static extern uint GetFinalPathNameByHandle(SafeFileHandle handle,StringBuilder buffer,uint size,uint flags);
-    static string Identity(string path) {
-        using var handle=CreateFile(path,0,7,IntPtr.Zero,3,0x02200000,IntPtr.Zero);
+    internal static string Identity(string path) {
+        using var handle=CreateFile(Files.Win32Path(path),0,7,IntPtr.Zero,3,0x02200000,IntPtr.Zero);
         var data=new uint[13];
         return !handle.IsInvalid && GetFileInformationByHandle(handle,data)?$"{data[7]}:{data[11]}:{data[12]}":null;
     }
@@ -69,10 +69,6 @@ sealed partial class FileView
     static void RequireFree(string path) {
         if(File.Exists(path) || Directory.Exists(path)) throw new IOException("Name already in use:\n"+path);
     }
-    static void MovePath(string from,string to) {
-        if(Directory.Exists(from)) Directory.Move(from,to);
-        else File.Move(from,to);
-    }
     void MoveBatch(string[] from,string[] to,string[] ids,bool rename) {
         var originals=new HashSet<string>(from,StringComparer.OrdinalIgnoreCase);
         if(to.Distinct(StringComparer.OrdinalIgnoreCase).Count()!=to.Length) throw new IOException("Duplicate names.");
@@ -81,21 +77,27 @@ sealed partial class FileView
             if(!rename || !originals.Contains(to[i])) RequireFree(to[i]);
             if(Files.Same(Path.GetFileName(to[i]),FolderData.Name)) throw new IOException("Reserved folder name.");
         }
-        var changes=new Stack<(string from,string to)>();
-        void Move(string a,string b) {MovePath(a,b);changes.Push((a,b));}
+        var changes=new Stack<(int index,string from,string to)>();
+        void Move(int index,string a,string b) {
+            bool copied=PathMove.Move(a,b);
+            changes.Push((index,a,b));
+            if(copied) ids[index]=Identity(b);
+        }
         try {
             var pending=(string[])from.Clone();
             // Stage overlapping names, including case-only changes.
             if(rename) for(int i=0;i<from.Length;i++) {
                 if(from[i]==to[i] || !to.Contains(from[i],StringComparer.OrdinalIgnoreCase)) continue;
                 pending[i]=Path.Combine(Path.GetDirectoryName(from[i]),Guid.NewGuid().ToString("N"));
-                Move(from[i],pending[i]);
+                Move(i,from[i],pending[i]);
             }
-            for(int i=0;i<from.Length;i++) if(pending[i]!=to[i]) Move(pending[i],to[i]);
+            for(int i=0;i<from.Length;i++) if(pending[i]!=to[i]) Move(i,pending[i],to[i]);
         } catch(Exception ex) {
             var errors=new List<string>{ex.Message};
             foreach(var change in changes) {
-                try {MovePath(change.to,change.from);}
+                try {
+                    if(PathMove.Move(change.to,change.from)) ids[change.index]=Identity(change.from);
+                }
                 catch(Exception error) {errors.Add(change.to+": "+error.Message);}
             }
             throw new IOException(string.Join("\n",errors),ex);
