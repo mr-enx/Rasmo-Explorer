@@ -58,6 +58,9 @@ static class ProgramInstallation
                     undo.Push(()=>File.Delete(dest));
                 }
             }
+            foreach(string name in Package)
+                if(!SameContents(hash,Path.Combine(source,name),Path.Combine(target,name)))
+                    throw new IOException("Installed file failed verification: "+name);
             FolderIntegration.Change(root,true,exe);
             canClean=true;
         } catch(Exception error) {

@@ -14,7 +14,7 @@ sealed partial class FileView
 {
     readonly Canvas overlays=new(){ClipToBounds=true};
     readonly Canvas frameLayer=new(){IsHitTestVisible=false};
-    readonly Border map=Box(null,"292929",12).Space(0,0,14,14);
+    readonly Border map=Box(null,"292929",12);
     readonly Border draft=Box(null,"245CC8FF",5);
     readonly Border boardTools=Box(null,"292929",12).Space(0,0,0,14);
     const double MapWidth=156,MapHeight=100;
@@ -83,6 +83,9 @@ sealed partial class FileView
         }
         Add("Note","\uE70B","Click for an 8 x 8 note or drag to choose the size");
         Add("Frame","\uE739","Drag around items to create a named frame");
+        Button options=null;
+        options=ControlButton(Glyph("\uE712",16),()=>((Explorer)Window.GetWindow(this)).BoardOptions(options),"Board options",34);
+        tools.Children.Add(options);
     }
 
     void SetTool(string name) {
@@ -235,7 +238,7 @@ sealed partial class FileView
         var text=Text(mark.Text,note?NoteFontSize(mark):frame?12:14,note?NoteInk(mark):"DDF5FF");
         text.VerticalAlignment=note?mark.Vertical:VerticalAlignment.Top;
         text.TextWrapping=note?TextWrapping.Wrap:TextWrapping.NoWrap;
-        if(System.Text.RegularExpressions.Regex.IsMatch(mark.Text,@"^[\s\d•]*[\u0600-\u06ff]")) text.FlowDirection=FlowDirection.RightToLeft;
+        if(rightToLeftNote.IsMatch(mark.Text)) text.FlowDirection=FlowDirection.RightToLeft;
         if(note && mark.Formatting.Length>0) NoteBox.Fill(text.Inlines,mark);
         if(note) text.TextAlignment=PhysicalAlignment(mark.Horizontal,text.FlowDirection);
         var handle=Box(text,note?"FFE18A":"255574",5);
@@ -401,6 +404,9 @@ sealed partial class FileView
         labels.Clear();
         if(noteInput!=null) PositionNoteEditor();
         if(frameStart!=null) overlays.Children.Add(draft);
+        linkTargets.Clear();
+        foreach(var area in gridLayout.Marks) if(area.Width>0) linkTargets[area.End]=area;
+        renderingLinks=true;
         foreach(var mark in gridLayout.Marks) {
             if(mark==editingOriginal || mark==reconnecting) continue;
             int first=overlays.Children.Count;
@@ -411,6 +417,9 @@ sealed partial class FileView
                     Panel.SetZIndex(overlays.Children[i],1);
             }
         }
+        renderingLinks=false;
+        linkTargets.Clear();
+        Guides();
         if(drop>=0) {
             var tip=Box(Text("Move to "+items[drop].Name,13,"C2FFDB").Space(10,6,10,6),"194332",5);
             tip.IsHitTestVisible=false;
@@ -434,7 +443,7 @@ sealed partial class FileView
     void DrawMap() {
         if(surface.ActualWidth<=0 || surface.ActualHeight<=0) return;
         boardTools.Visibility=map.Visibility=Visibility.Visible;
-        map.Margin=new Thickness(0,0,14,surface.ActualWidth<540?74:14);
+        map.Margin=new Thickness(0,0,0,surface.ActualWidth<540?60:0);
         mapZoom.Text=Math.Round(Zoom*100)+"%";
         if(mapImage.Visibility==Visibility.Collapsed) return;
         var view=new Rect(-x/GridStep,-y/GridStep,surface.ActualWidth/GridStep,surface.ActualHeight/GridStep);
@@ -446,14 +455,20 @@ sealed partial class FileView
             mappedRevision=gridLayout.Revision;
             contentBounds=Rect.Empty;
             mapContent=new DrawingGroup();
-            using(var dc=mapContent.Open()) {
+            var shapes=new StreamGeometry{FillRule=FillRule.Nonzero};
+            using(var dc=shapes.Open()) {
                 foreach(var f in items) {
                     var rect=Item(f);
                     contentBounds.Union(rect);
-                    dc.DrawRectangle(Color("A2C4FF"),null,rect);
+                    dc.BeginFigure(rect.TopLeft,true,true);
+                    dc.LineTo(rect.TopRight,false,false);
+                    dc.LineTo(rect.BottomRight,false,false);
+                    dc.LineTo(rect.BottomLeft,false,false);
                 }
             }
-            mapContent=mapContent.CloneCurrentValue(); mapContent.Freeze();
+            shapes.Freeze();
+            using(var dc=mapContent.Open()) dc.DrawGeometry(Color("A2C4FF").CloneCurrentValue(),null,shapes);
+            mapContent.Freeze();
             foreach(var m in gridLayout.Marks) if(m.Width>0) contentBounds.Union(Area(m.Start,m.Width,m.Height));
         }
         bounds.Union(contentBounds);
@@ -477,7 +492,6 @@ sealed partial class FileView
             if(!view.Contains(contentBounds) && !contentBounds.IsEmpty)
                 dc.DrawRectangle(null,new Pen(Color("AABBD4"),1),Fit(view));
         }
-        drawing=drawing.CloneCurrentValue(); drawing.Freeze();
-        mapImage.Source=new DrawingImage(drawing);
+        mapImage.Source=new DrawingImage((DrawingGroup)drawing.GetCurrentValueAsFrozen());
     }
 }

@@ -20,7 +20,7 @@ static class ShellTransfer
 
     [ComImport,Guid("947AAB5F-0A5C-4C13-B4D6-4BF7836FC9F8"),InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     interface IFileOperation {
-        void Advise(IntPtr sink,out uint cookie);
+        void Advise(IProgressSink sink,out uint cookie);
         void Unadvise(uint cookie);
         void SetOperationFlags(uint flags);
         void SetProgressMessage(IntPtr message);
@@ -83,17 +83,28 @@ static class ShellTransfer
         public void PostDeleteItem(uint f,IntPtr i,int hr,IntPtr c) {}
         public void PreNewItem(uint f,IntPtr d,IntPtr n) {}
         public void PostNewItem(uint f,IntPtr d,IntPtr n,IntPtr t,uint a,int hr,IntPtr c) {}
-        public void UpdateProgress(uint total,uint done) {}
+        internal IProgress<double> Progress;
+        int previous=-1;
+        public void UpdateProgress(uint total,uint done) {
+            if(total==0 || Progress==null) return;
+            int part=(int)(1000d*done/total);
+            if(part==previous) return;
+            previous=part;
+            Progress.Report((double)done/total);
+        }
         public void ResetTimer() {}
         public void PauseTimer() {}
         public void ResumeTimer() {}
     }
 
     internal static Task Run(IntPtr owner,string folder,string[] sources,bool move,List<string> completed,List<string> movedFrom,List<string> failures) {
+        return Track(owner,folder,sources,move,completed,movedFrom,failures,null);
+    }
+    internal static Task Track(IntPtr owner,string folder,string[] sources,bool move,List<string> completed,List<string> movedFrom,List<string> failures,IProgress<double> progress) {
         var finished=new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         var worker=new Thread(()=>{
             try {
-                Execute(owner,folder,sources,move,completed,movedFrom,failures);
+                Execute(owner,folder,sources,move,completed,movedFrom,failures,progress);
                 finished.SetResult(true);
             } catch(Exception ex) {finished.SetException(new IOException(ex.Message,ex));}
         });
@@ -102,7 +113,7 @@ static class ShellTransfer
         return finished.Task;
     }
 
-    static void Execute(IntPtr owner,string folder,string[] sources,bool move,List<string> completed,List<string> movedFrom,List<string> failures) {
+    static void Execute(IntPtr owner,string folder,string[] sources,bool move,List<string> completed,List<string> movedFrom,List<string> failures,IProgress<double> progress) {
         var operation=(IFileOperation)Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("3AD05575-8857-4850-9277-11B85BDB8E09")));
         var queued=new List<Transfer>();
         var reserved=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -139,7 +150,10 @@ static class ShellTransfer
                 }
             }
             if(queued.Count==0) return;
+            uint cookie=0;
+            if(progress!=null) operation.Advise(new Transfer{Progress=progress},out cookie);
             int result=operation.PerformOperations();
+            if(cookie!=0) operation.Unadvise(cookie);
             operation.GetAnyOperationsAborted(out bool aborted);
             foreach(var transfer in queued) {
                 if(!transfer.Done || (move && (File.Exists(transfer.Source) || Directory.Exists(transfer.Source)))) continue;

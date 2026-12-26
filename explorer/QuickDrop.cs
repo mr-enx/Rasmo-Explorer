@@ -105,7 +105,7 @@ sealed partial class Explorer
         if(dropping) CancelHover();
         e.Handled=true;
         e.Effects=DragDropEffects.None;
-        if(copying || folder==null || folder is Files.Home or Files.PC or Files.Bin ||
+        if(copying && jobs.Count==0 || folder==null || folder is Files.Home or Files.PC or Files.Bin ||
             Files.Same(files.DragSourceFolder,folder) || !e.AllowedEffects.HasFlag(DragDropEffects.Copy) ||
             !e.Data.GetDataPresent(DataFormats.FileDrop)) return;
         e.Effects=DragDropEffects.Copy;
@@ -118,9 +118,11 @@ sealed partial class Explorer
         CopyToBoard(sources,null,origin,destination:background ? null : folder);
     }
 
-    internal bool CanAddItems=>activeDocument==null && !copying && current!=null && (current.Mode!=Mode.Board || boardLayout!=null) &&
+    internal bool CanAddItems=>activeDocument==null && (!copying || jobs.Count>0) && current!=null && (current.Mode!=Mode.Board || boardLayout!=null) &&
         current.Path!=Files.Home && current.Path!=Files.PC && current.Path!=Files.Bin;
     void InitDrop() {
+        transferLabel.Cursor=Cursors.Hand;
+        transferLabel.MouseLeftButtonUp+=(_,_)=>ShowQueue();
         files.InitBackgroundMenu(BackgroundMenu);
         files.AllowDrop=true;
         hoverTimer.Tick+=(_,_)=>{
@@ -206,6 +208,7 @@ sealed partial class Explorer
         throw new IOException("No available name.");
     }
     async void CreateAt(Cell origin,bool directory) {
+        if(copying) return;
         var folder=current.Path;
         bool onBoard=current.Mode==Mode.Board;
         copying=true;
@@ -288,12 +291,20 @@ sealed partial class Explorer
         var movedFrom=new List<string>();
         var failures=new List<string>();
         bool onBoard=destination==null && current.Mode==Mode.Board;
+        var page=boardPage;
+        var job=new Job((move?"Move":"Copy")+" · "+(sources.FirstOrDefault()??"Image")+" → "+folder);
+        jobs.Add(job);
+        DisplayJobs();
+        try {await transferLine.WaitAsync(job.Cancel.Token);}
+        catch(OperationCanceledException){jobs.Remove(job);job.Cancel.Dispose();DisplayJobs();return;}
+        transferStatus=move?"Moving…":"Copying…";
+        DisplayJobs();
         copying=true;
         UpdateCommands();
         try {
             if(picture!=null) completed.Add(await Task.Run(()=>SaveClipboardImage(folder,picture)));
-            else await ShellTransfer.Run(new System.Windows.Interop.WindowInteropHelper(this).Handle,
-                folder,sources,move,completed,movedFrom,failures);
+            else await RunTransfer(folder,sources,move,completed,movedFrom,failures);
+            onBoard=onBoard && current==tab && boardPage==page && Files.Same(folder,current.Path);
             if(completed.Count>0) {
                 if(move) files.RecordMove(movedFrom.ToArray(),completed.ToArray());
                 else files.RecordCreation(completed.ToArray());
@@ -314,7 +325,10 @@ sealed partial class Explorer
             else UpdateSelection();
         } catch(OperationCanceledException) {}
           catch(Exception ex) when(ex is IOException or UnauthorizedAccessException) {failures.Add(ex.Message);}
-        finally {copying=false;UpdatePaste();}
+        finally {
+            jobs.Remove(job);job.Cancel.Dispose();copying=jobs.Count>0;
+            DisplayJobs();transferLine.Release();UpdatePaste();
+        }
         if(failures.Count>0) MessageBox.Show(this,string.Join("\n",failures.Take(5)),"Quick Drop");
     }
 

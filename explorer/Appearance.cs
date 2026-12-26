@@ -55,8 +55,8 @@ static class Appearance
             "244F4F"=>"CDEDEB", "345238" or "286747"=>"CBECD4", "655121"=>"FCEBB7",
             "6B3C29"=>"FFD8C6", "693441"=>"FFD5DE", "53396B"=>"E9D4FF",
             "29455B" or "365D76" or "17577E" or "304D66"=>"CDE8FF",
-            "B0B9C1" or "AAB5C0" or "AABBD4"=>"4E6072",
-            "60CDFF" or "77CFFF" or "A4DEFE" or "C7E9FF" or "8ACFFF" or "69DAFF"=>"0069A3",
+            "B0B9C1" or "AAB5C0" or "AABBD4" or "AABBCD" or "CBD8E5" or "C2FFDB"=>"40566B",
+            "A4DEFE" or "C7E9FF" or "7ACFFF" or "8ACFFF" or "77CFFF" or "60CDFF" or "69DAFF"=>"0069A3",
             "FF9898" or "FF9999"=>"AF2525",
             "101820"=>"F8FAFC",
             _=>null

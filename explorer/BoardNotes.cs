@@ -295,6 +295,12 @@ sealed partial class FileView
         double px=Math.Max(0,(mark.Width==1?0:8)-edge);
         double py=Math.Max(0,(mark.Height==1?0:5)-edge);
         box.Padding=new Thickness(px,py,px,py);
+        // A single cell has no padding to absorb the solid note's edit border.
+        if(editing) {
+            double x=solid && mark.Width==1?-edge:0;
+            double y=solid && mark.Height==1?-edge:0;
+            noteInput.Margin=new Thickness(x,y,x,y);
+        }
     }
 
     void EditNote(BoardMark mark,bool create) {
@@ -334,8 +340,9 @@ sealed partial class FileView
         flow==FlowDirection.LeftToRight || alignment==TextAlignment.Center?alignment:
         alignment==TextAlignment.Left?TextAlignment.Right:TextAlignment.Left;
 
+    static readonly System.Text.RegularExpressions.Regex rightToLeftNote=new(@"^[\s\d•]*[\u0600-\u06ff]",System.Text.RegularExpressions.RegexOptions.Compiled);
     void SetNoteDirection(NoteBox input) {
-        input.FlowDirection=System.Text.RegularExpressions.Regex.IsMatch(input.Text,@"^[\s\d•]*[\u0600-\u06ff]")?
+        input.FlowDirection=rightToLeftNote.IsMatch(input.Text)?
             FlowDirection.RightToLeft:FlowDirection.LeftToRight;
         input.TextAlignment=PhysicalAlignment(selectedMark.Horizontal,input.FlowDirection);
     }
@@ -363,7 +370,7 @@ sealed partial class FileView
             next=next with {Width=width,Height=height};
         }
         if(next==mark) return;
-        if(mark.Horizontal==TextAlignment.Right)
+        if(mark.Horizontal is TextAlignment.Right or TextAlignment.Center)
             next=next with {Start=mark.Start.Shifted(mark.Width-next.Width,0)};
         selectedMark=next;
         PositionNoteEditor();
@@ -391,9 +398,19 @@ sealed partial class FileView
         noteEditor.Child=null;
         noteEditorHost.Visibility=Visibility.Collapsed;
         selectedMark=original;
-        if(save && next!=original && gridLayout.Change(original,next)) {
-            selectedMark=next;
-            message.Text="";
+        if(save && next!=original) {
+            if(gridLayout.Change(original,next)) {
+                selectedMark=next;
+                message.Text="";
+            } else if(next!=null) {
+                // A conflicting save must not silently discard the text in the editor.
+                var text=new TextBox{Text=next.Text,IsReadOnly=true,TextWrapping=TextWrapping.Wrap,
+                    AcceptsReturn=true,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,Margin=new Thickness(10)};
+                var dialog=new Window{Owner=Window.GetWindow(this),Title="Note not saved — copy your changes before closing",
+                    Content=text,Width=520,Height=300,WindowStartupLocation=WindowStartupLocation.CenterOwner};
+                dialog.Loaded+=(_,_)=>{text.Focus();text.SelectAll();};
+                dialog.ShowDialog();
+            }
         }
         RenderBoard();
         Changed?.Invoke();

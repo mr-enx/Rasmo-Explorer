@@ -183,13 +183,12 @@ sealed partial class FileView
     async Task ShowFolderPreview(Image image,Entry folder,CancellationToken cancel) {
         int columns=BoardColumns,sort=sortColumn;
         bool desc=descending;
-        string storage=Path.GetDirectoryName(gridLayout.Key);
         try {
             var result=await Task.Run(()=>{
                 var files=Files.Read(folder.Path,cancel);
                 Files.Sort(files,sort,desc);
                 cancel.ThrowIfCancellationRequested();
-                var layout=new BoardLayout(folder.Path,files,columns,storage);
+                var layout=new BoardLayout(folder.Path,files,columns,null,"",false,true);
                 return (files,layout,drawing:Overview(layout,files,cancel));
             },cancel);
             cancel.ThrowIfCancellationRequested();

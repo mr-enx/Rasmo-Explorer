@@ -84,7 +84,9 @@ sealed partial class FileView
             r=new Rect(World(cell),new Size(gridLayout.StyleOf(id).Size*GridStep,gridLayout.Rows(id)*GridStep));
             return true;
         }
-        var mark=gridLayout.Marks.FirstOrDefault(m=>m.Width>0 && m.End==id);
+        BoardMark mark;
+        if(renderingLinks) mark=linkTargets.TryGetValue(id,out var targetMark)?targetMark:null;
+        else mark=gridLayout.Marks.FirstOrDefault(m=>m.Width>0 && m.End==id);
         r=mark==null?Rect.Empty:MarkRect(mark);
         return mark!=null;
     }
@@ -216,7 +218,13 @@ sealed partial class FileView
         if(DetailLevel<2) return new List<Point>{Port(a,from),Port(b,to)};
         return Route(a,from,b,to);
     }
+    readonly Dictionary<string,BoardMark> linkTargets=new();
+    bool renderingLinks;
     void DrawLink(BoardMark mark) {
+        if(!LinkBounds(mark.Text,out var source) || !LinkBounds(mark.End,out var dest)) return;
+        var bounds=Rect.Union(source,dest);
+        bounds.Inflate(4*GridStep+24,4*GridStep+24);
+        if(!bounds.IntersectsWith(new Rect(surface.RenderSize))) return;
         var points=LinkRoute(mark,out _,out int to);
         if(points==null) return;
         if(DetailLevel>=2) {PaintArrow(overlays,points,to,mark);return;}

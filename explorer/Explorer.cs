@@ -30,6 +30,7 @@ sealed partial class Explorer : Window
         using(var stream=Assembly.GetExecutingAssembly().GetManifestResourceStream("Theme.xaml"))
             app.Resources=(ResourceDictionary)XamlReader.Load(stream);
         Appearance.Start(app);
+        app.Exit+=(_,_)=>BoardLayout.FinishCameras();
         string start=null;
         if(args.Length==2 && args[0]=="--folder") {
             if(!Directory.Exists(args[1])) {
@@ -44,9 +45,13 @@ sealed partial class Explorer : Window
     sealed class Tab {
         public string Path;
         public Mode? ChosenMode,HomeMode;
-        public Mode Mode => Path==Files.Home ? HomeMode??Mode.Tiles : ChosenMode??(Path==Files.PC ? Mode.Tiles : Mode.Details);
+        public Mode Mode => Path==Files.Home ? HomeMode??Mode.Tiles :
+            ChosenMode==Mode.Board && System.IO.Path.IsPathRooted(Path) && !string.IsNullOrWhiteSpace(Filter) ? Mode.Details :
+            ChosenMode??(Path==Files.PC ? Mode.Tiles : Mode.Details);
         public Stack<string> Back=new(),Forward=new();
-        public string Filter="";
+        public string Filter="",Page="";
+        public double Offset;
+        public string[] Picks=Array.Empty<string>();
         public int Sort=Files.ModifiedSort;
         public bool Desc=true;
     }
@@ -108,10 +113,30 @@ sealed partial class Explorer : Window
         Put(root,Commands(),Dock.Top);
         Put(root,new Border{Height=1,Background=Color("111111")},Dock.Top);
         Put(root,StatusBar(),Dock.Bottom);
-        var sidebar=new ScrollViewer{Content=nav,Width=194,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,
+        var sidebar=new ScrollViewer{Content=nav,MinWidth=140,Width=Math.Max(140,ExplorerPreferences.Read("SidebarWidth")??194),
+            VerticalScrollBarVisibility=ScrollBarVisibility.Auto,
             HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled,Background=Color("191919")};
         Put(root,sidebar);
-        Put(root,new Border{Width=1,Background=Color("333333")});
+        root.SizeChanged+=(_,_)=>sidebar.MaxWidth=Math.Max(140,root.ActualWidth*.45);
+        var divider=new Border{Width=1,Background=Color("333333")};
+        var grip=new Border{Width=7,Cursor=Cursors.SizeWE,Background=Brushes.Transparent,Child=divider};
+        grip.MouseEnter+=(_,_)=>divider.Background=Color("60CDFF");
+        grip.MouseLeave+=(_,_)=>divider.Background=Color("333333");
+        double offset=0;
+        grip.MouseLeftButtonDown+=(_,e)=>{
+            offset=e.GetPosition(root).X-sidebar.ActualWidth;
+            e.Handled=grip.CaptureMouse();
+        };
+        grip.MouseMove+=(_,e)=>{
+            if(grip.IsMouseCaptured)
+                sidebar.Width=Math.Max(sidebar.MinWidth,Math.Min(sidebar.MaxWidth,e.GetPosition(root).X-offset));
+        };
+        grip.MouseLeftButtonUp+=(_,_)=>{
+            if(!grip.IsMouseCaptured) return;
+            grip.ReleaseMouseCapture();
+            ExplorerPreferences.Save(("SidebarWidth",(int)Math.Round(sidebar.Width)));
+        };
+        Put(root,grip);
         details.Width=280;
         details.Visibility=Visibility.Collapsed;
         InitPages();
@@ -125,10 +150,25 @@ sealed partial class Explorer : Window
         files.Transferred=Refresh;
         files.Sort=n=>SetSort(n);
         files.ViewChanged=mode=>{RememberView(mode);UpdateSelection();RenderPages();};
-        files.Changed=UpdateSelection;
-        Closing+=(_,_)=>files.FinishHistory();
+        files.Changed=()=>{
+            if(!initialRead && files.SelectionCount>0)
+                foreach(var other in tabs) if(other!=current) other.Picks=Array.Empty<string>();
+            UpdateSelection();
+        };
+        Closing+=(_,e)=>{if(!e.Cancel) files.FinishHistory();};
         InitUpdates();
-        Closed+=(_,_)=>sidebarLoad?.Cancel();
+        Closed+=(_,_)=>{sizing?.Cancel();SaveSession();};
+        double dpi=VisualTreeHelper.GetDpi(this).PixelsPerDip;
+        DpiChanged+=(_,args)=>{
+            if(dpi==args.NewDpi.PixelsPerDip) return;
+            dpi=args.NewDpi.PixelsPerDip;
+            Dispatcher.InvokeAsync(()=>{if(IsLoaded && current!=null) {files.RefreshDpi();Tabs();}});
+        };
+        StateChanged+=(_,_)=>{
+            if(WindowState==WindowState.Minimized) {TrimIcons();MediaCard.Trim();}
+            else RequestUpdate();
+        };
+        Closed+=(_,_)=>{sidebarLoad?.Cancel();CancelSearch();files.StopMeasurements();};
         InitDrop();
         PreviewKeyDown+=Keys;
         MouseDown+=(_,e)=>{
@@ -136,7 +176,7 @@ sealed partial class Explorer : Window
             if(e.ChangedButton==MouseButton.XButton2) History(true);
         };
         Loaded+=async (_,_)=>{
-            if(initialTab==null) NewTab(start??Files.DefaultFolders[0].Path);
+            if(initialTab==null) StartTabs(start);
             else {
                 tabs.Add(initialTab);
                 Switch(initialTab);
@@ -144,9 +184,10 @@ sealed partial class Explorer : Window
             }
             if(startMasonry) View(Mode.Masonry,remember:false);
             else if(startOnBoard) View(Mode.Board,remember:false);
-            _ = Dispatcher.InvokeAsync(WarmBin,System.Windows.Threading.DispatcherPriority.ApplicationIdle);
-            drives=await Task.Run(Files.Drives);
-            Sidebar();
+            if(current.Path!=Files.PC && current.Path!=Files.Home) {
+                var found=await Task.Run(Files.Drives);
+                if(IsLoaded && !drives.SequenceEqual(found)) {drives=found;Sidebar();}
+            }
         };
     }
 
@@ -169,11 +210,6 @@ sealed partial class Explorer : Window
         StateChanged+=(_,_)=>((Button)controls.Children[1]).Content=Glyph(WindowState==WindowState.Maximized?"\uE923":"\uE922",10);
         Caption("\uE8BB",Close,"Close");
         Put(title,controls,Dock.Right);
-        files.Playback.Step=files.StepMedia;
-        var player=files.Playback.View;
-        WindowChrome.SetIsHitTestVisibleInChrome(player,true);
-        Put(title,player,Dock.Right);
-        player.IsVisibleChanged+=(_,_)=>{if(current!=null) Tabs();};
         tabStrip.HorizontalAlignment=HorizontalAlignment.Left;
         WindowChrome.SetIsHitTestVisibleInChrome(tabStrip,true);
         title.Children.Add(tabStrip.Space(8,7));
@@ -183,7 +219,7 @@ sealed partial class Explorer : Window
     }
     void Tabs() {
         tabStrip.Children.Clear();
-        double width=Math.Min(240,Math.Max(54,(ActualWidth-205-(files.Playback.View.IsVisible?297:0))/tabs.Count));
+        double width=Math.Min(240,Math.Max(54,(ActualWidth-205)/tabs.Count));
         foreach(var tab in tabs) {
             var bar=new DockPanel{Width=width,Background=Brushes.Transparent};
             var remove=Btn(Glyph("\uE8BB",10),()=>CloseTab(tab),"Close tab",Math.Min(32,width-30)).Space(0,0,4);
@@ -197,6 +233,7 @@ sealed partial class Explorer : Window
             var select=Btn(content,()=>{ if(tab!=current) Switch(tab); },tab.Path);
             select.Style=(Style)FindResource("TabButton");
             EnableTabDrag(select,tab);
+            TabMenu(select,tab);
             select.HorizontalContentAlignment=HorizontalAlignment.Stretch;
             bar.Children.Add(select);
             var resting=Color(tab==current?"272727":"202020");
@@ -263,15 +300,29 @@ sealed partial class Explorer : Window
         Put(band,Row(back,forward,up,Btn(Glyph("\uE72C"),Refresh,"Refresh (F5)",40)).Space(6,0,10));
         var find=new DockPanel{Height=32,Width=250};
         band.SizeChanged+=(_,_)=>find.Width=Math.Max(175,Math.Min(340,ActualWidth*.24));
-        Put(find,Btn(Glyph("\uE721",14),()=>search.Focus(),"Search this folder",34),Dock.Right);
+        var lens=Btn(Glyph("\uE721",14),()=>{search.Focus();StartSearchNow();},"Search this folder and subfolders",34);
+        var indexOption=new MenuItem{Header="Windows index first",IsCheckable=true};
+        indexOption.Click+=(_,_)=>{
+            useIndex=indexOption.IsChecked;
+            if(treeHits!=null){CancelSearch();Display();StartSearchNow();}
+        };
+        lens.ContextMenu=new ContextMenu();
+        lens.ContextMenu.Items.Add(indexOption);
+        Put(find,lens,Dock.Right);
         var overlay=new Grid();
         overlay.Children.Add(hint.Space(12));
         overlay.Children.Add(search.Space(6));
+        search.ToolTip="Search this folder and subfolders · Esc to clear";
+        search.KeyDown+=(_,e)=>{
+            if(e.Key==Key.Enter && current.Mode!=Mode.Board && Path.IsPathRooted(current.Path)){e.Handled=true;StartSearchNow();}
+        };
         search.TextChanged+=(_,_)=>{
             hint.Visibility=search.Text.Length==0?Visibility.Visible:Visibility.Collapsed;
             if(!updating && current!=null) {
+                CancelSearch();
                 current.Filter=search.Text;
-                if(current.Mode==Mode.Board) files.Find(current.Filter);
+                if(FullBoard && current.Mode!=Mode.Board) FullScreen();
+                if(current.Mode==Mode.Board && files.Mode==Mode.Board) files.Find(current.Filter);
                 else Display();
             }
         };
@@ -346,11 +397,45 @@ sealed partial class Explorer : Window
         }
     }
 
-    readonly HashSet<string> expandedDrives=new(StringComparer.OrdinalIgnoreCase);
+    readonly HashSet<string> expandedPaths=new(StringComparer.OrdinalIgnoreCase);
     CancellationTokenSource sidebarLoad;
 
-    async void LoadDriveChildren(string path,StackPanel panel,CancellationToken token) {
-        var message=Text("Loading�",12,"AAAAAA").Space(48,6,0,6);
+    static int TreeIndent(int depth)=>10+Math.Min(depth,5)*14;
+
+    void AddBranch(StackPanel parent,Button link,string path,int depth,CancellationToken token) {
+        var row=new DockPanel();
+        var arrow=Glyph("\uE76C",10);
+        var toggle=new Button{Content=arrow,Width=24}.Space(TreeIndent(depth));
+        Put(row,toggle);
+        row.Children.Add(link);
+        parent.Children.Add(row);
+        var children=new StackPanel();
+        parent.Children.Add(children);
+        CancellationTokenSource branch=null;
+        toggle.Click+=(_,_)=>{
+            if(!expandedPaths.Add(path)) expandedPaths.Remove(path);
+            Update();
+        };
+        void Update() {
+            bool open=expandedPaths.Contains(path);
+            arrow.Text=open?"\uE70D":"\uE76C";
+            toggle.ToolTip=(open?"Collapse ":"Expand ")+(depth==0?"drive":"folder");
+            if(open) {
+                branch=CancellationTokenSource.CreateLinkedTokenSource(token);
+                LoadSidebarChildren(path,children,depth+1,branch.Token);
+            } else {
+                branch?.Cancel();
+                branch?.Dispose();
+                branch=null;
+                children.Children.Clear();
+            }
+        }
+        Update();
+    }
+
+    async void LoadSidebarChildren(string path,StackPanel panel,int depth,CancellationToken token) {
+        int indent=TreeIndent(depth)+24;
+        var message=Text("Loading\u2026",12,"AAAAAA").Space(indent,6,0,6);
         panel.Children.Add(message);
         try {
             var children=await Task.Run(()=>{
@@ -359,12 +444,13 @@ sealed partial class Explorer : Window
                 return list;
             },token);
             if(token.IsCancellationRequested) return;
-            if(children.Length==0) {message.Text="Empty drive";return;}
+            if(children.Length==0) {message.Text=depth==1?"Empty drive":"Empty folder";return;}
             panel.Children.Clear();
+            int count=0;
             foreach(var child in children) {
                 if(token.IsCancellationRequested) return;
                 var line=new DockPanel();
-                Put(line,Icon(child,16).Space(48,0,8));
+                Put(line,Icon(child,16).Space(child.Folder?0:indent,0,8));
                 line.Children.Add(Text(child.Name));
                 var button=Btn(line,()=>files.OpenEntry(child),child.Path);
                 button.HorizontalContentAlignment=HorizontalAlignment.Stretch;
@@ -372,13 +458,13 @@ sealed partial class Explorer : Window
                     PinMenu(button,child.Path);
                     EnableLocationDrop(button,child.Path,()=>{if(!Files.Same(current.Path,child.Path)) Navigate(child.Path);});
                     if(Files.Same(current.Path,child.Path)) button.Background=Color("333333");
-                }
-                panel.Children.Add(button);
-                if(panel.Children.Count%50==0) await System.Windows.Threading.Dispatcher.Yield();
+                    AddBranch(panel,button,child.Path,depth,token);
+                } else panel.Children.Add(button);
+                if(++count%50==0) await System.Windows.Threading.Dispatcher.Yield();
             }
         } catch(OperationCanceledException) {}
           catch(Exception ex) when(ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) {
-            message.Text="Drive unavailable";
+            message.Text=depth==1?"Drive unavailable":"Folder unavailable";
             message.ToolTip=ex.Message;
         }
     }
@@ -405,7 +491,7 @@ sealed partial class Explorer : Window
             if(pinned) Put(line,Glyph(PinIcon(true),12,"FFD166").Space(4,0,6),Dock.Right);
             line.Children.Add(Text(name));
             var b=SidebarLink(line,path,path);
-            if(pinned) PinMenu(b,path);
+            if(pinned) {PinMenu(b,path);OrderPin(b,path);}
             if(path.Length==3 && path[1]==':') b.PreviewMouseRightButtonUp+=(_,e)=>{
                 e.Handled=true;
                 var options=DriveTools.Menu(this,path,()=>Navigate(path));
@@ -416,19 +502,7 @@ sealed partial class Explorer : Window
             b.HorizontalContentAlignment=HorizontalAlignment.Stretch;
             if(Files.Same(current.Path,path)) b.Background=Color("333333");
             if(!drive) {nav.Children.Add(b);return;}
-            bool expanded=expandedDrives.Contains(path);
-            var row=new DockPanel();
-            Put(row,Btn(Glyph(expanded?"\uE70D":"\uE76C",10),()=>{
-                if(!expandedDrives.Add(path)) expandedDrives.Remove(path);
-                Sidebar();
-            },expanded?"Collapse drive":"Expand drive",24).Space(10));
-            row.Children.Add(b);
-            nav.Children.Add(row);
-            if(expanded) {
-                var children=new StackPanel();
-                nav.Children.Add(children);
-                LoadDriveChildren(path,children,sidebarLoad.Token);
-            }
+            AddBranch(nav,b,path,0,sidebarLoad.Token);
         }
         Link(Files.Home,"Home",18);
         Link(Files.Bin,Files.Bin,18);
@@ -459,19 +533,23 @@ sealed partial class Explorer : Window
     }
     void CloseTab(Tab tab) {
         int i=tabs.IndexOf(tab);
+        if(i<0) return;
+        if(tabs.Count==1) {Close();return;}
         tabs.Remove(tab);
-        if(tabs.Count==0) Close();
-        else if(tab==current) Switch(tabs[Math.Min(i,tabs.Count-1)]);
+        if(tab==current) Switch(tabs[Math.Min(i,tabs.Count-1)]);
         else Tabs();
     }
-    void Switch(Tab tab) {current=tab;LoadPath();}
+    void Switch(Tab tab) {CaptureTab();current=tab;LoadPath();}
     void Navigate(string path) {
+        CaptureTab();
         if(!Files.Same(path,current.Path)) {
             current.Back.Push(current.Path);
             current.Forward.Clear();
         }
         current.Filter="";
         current.Path=path;
+        current.Picks=Array.Empty<string>();current.Page="";
+        offsets.TryGetValue(path,out current.Offset);
         LoadPath();
     }
     void Up() {
@@ -481,16 +559,25 @@ sealed partial class Explorer : Window
     void History(bool next) {
         var stack=next?current.Forward:current.Back;
         if(stack.Count==0) return;
+        CaptureTab();
         (next?current.Back:current.Forward).Push(current.Path);
         current.Path=stack.Pop();
+        current.Picks=Array.Empty<string>();current.Page="";
+        offsets.TryGetValue(current.Path,out current.Offset);
         current.Filter="";
         LoadPath();
     }
     void Refresh()=>LoadPath(preserve:true);
     async void LoadPath(bool preserve=false) {
+        CancelSearch();
+        if(FullBoard && current.Mode!=Mode.Board) FullScreen();
         SetFileMode();
+        revealPath=null;
+        if(!preserve) boardPage=current.Page;
         LoadPages();
+        partialPage=null;
         loading?.Cancel();
+        loading?.Dispose();
         loading=new();
         var token=loading.Token;
         var path=current.Path;
@@ -511,6 +598,7 @@ sealed partial class Explorer : Window
         if(!preserve) boardLayout=null;
         if(path==Files.Bin) {
             await LoadBinAsync(token,preserve);
+            if(!preserve && !token.IsCancellationRequested) RestorePosition();
             return;
         }
         if(!preserve) {
@@ -518,11 +606,41 @@ sealed partial class Explorer : Window
             empty="Working on it…";
             Display();
         }
+        BoardLayout prepared=null;
         try {
-            var result=await Task.Run(()=>Files.Read(path,token),token);
+            int field=current.Sort;
+            bool desc=current.Desc;
+            void Preview(Entry[] page) {
+                Files.Sort(page,field,desc);
+                Dispatcher.InvokeAsync(()=>{
+                    if(token.IsCancellationRequested || !initialRead || current.Mode==Mode.Board || entries.Length!=0 ||
+                       current.Filter.Length!=0 || current.Sort!=field || current.Desc!=desc) return;
+                    entries=partialPage=page;
+                    RememberOrder(page,page,field,desc);
+                    Display();
+                },System.Windows.Threading.DispatcherPriority.Background);
+            }
+            var pageId=boardPage;
+            int columns=files.BoardColumns;
+            bool prepareBoard=!preserve && current.Mode==Mode.Board;
+            Action<Entry[]> first=preserve || current.Mode==Mode.Board ? null : Preview;
+            var result=await Task.Run(()=>{
+                var list=Files.ReadFolder(path,token,first);
+                token.ThrowIfCancellationRequested();
+                var order=Order(list,field,desc,path);
+                token.ThrowIfCancellationRequested();
+                var layout=prepareBoard ? new BoardLayout(path,order,columns,page:pageId) : null;
+                return (list,order,layout);
+            },token);
             if(token.IsCancellationRequested) return;
-            entries=result;
-            if(path==Files.PC) {drives=result;Sidebar();}
+            entries=result.list;
+            if(current.Mode==Mode.Board && pageId==boardPage && field==current.Sort && desc==current.Desc && columns==files.BoardColumns)
+                prepared=result.layout;
+            RememberOrder(entries,result.order,field,desc);
+            if(path==Files.PC || path==Files.Home) {
+                drives=entries.Where(d=>Path.GetDirectoryName(d.Path)==null).ToArray();
+                Sidebar();
+            }
             empty=EmptyFolderMessage;
         } catch(OperationCanceledException) {return;}
           catch(Exception ex) when(ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) {
@@ -530,27 +648,75 @@ sealed partial class Explorer : Window
             entries=Array.Empty<Entry>();
             empty=ex is UnauthorizedAccessException ? "Access to this folder is denied." : "This location is unavailable.";
         }
+        partialPage=null;
         initialRead=false;
-        boardLayout=null;
-        if(preserve) files.RefreshVisible(()=>Display(true));
-        else Display();
+        boardLayout=prepared;
+        if(preserve || (files.SelectionCount>0 && files.Count>0 && current.Mode!=Mode.Board)) files.RefreshVisible(()=>Display(true));
+        else Display(prepared:prepared);
+        if(!preserve) RestorePosition();
         RenderPages();
         UpdateSelection();
     }
-    void SetSort(int field,bool? desc=null) {
-        current.Desc=desc??(field==current.Sort && !current.Desc);
+    Entry[] ordered,orderSource,partialPage;
+    int orderField,sortRequest;
+    bool orderDescending;
+    // Reuse a previous order only after a fresh scan confirms all metadata.
+    // Weak references allow memory pressure to evict both arrays immediately.
+    readonly List<(string Path,int Field,bool Desc,WeakReference<Entry[]> Input,WeakReference<Entry[]> Sorted)> recent=new();
+    Entry[] Order(Entry[] source,int field,bool desc,string path) {
+        bool cacheable=source.Length>=256 && Path.IsPathRooted(path);
+        if(cacheable) {
+            lock(recent) foreach(var item in recent) {
+                if(item.Path==path && item.Field==field && item.Desc==desc &&
+                   item.Input.TryGetTarget(out var old) && item.Sorted.TryGetTarget(out var sorted) &&
+                   source.SequenceEqual(old)) return sorted;
+            }
+        }
+        var result=(Entry[])source.Clone();
+        Files.Sort(result,field,desc);
+        if(cacheable) lock(recent) {
+            if(recent.Count>=6) recent.RemoveAt(0);
+            recent.Add((path,field,desc,new(source),new(result)));
+        }
+        if(path==Files.Home) result=result.OrderBy(f=>Array.IndexOf(Files.Pins,f) is int index && index>=0?index:int.MaxValue).ToArray();
+        return result;
+    }
+    void RememberOrder(Entry[] source,Entry[] result,int field,bool desc) {
+        orderSource=source;ordered=result;orderField=field;orderDescending=desc;
+    }
+    Entry[] SortedEntries() {
+        if(orderSource!=entries || orderField!=current.Sort || orderDescending!=current.Desc)
+            RememberOrder(entries,Order(entries,current.Sort,current.Desc,current.Path),current.Sort,current.Desc);
+        return ordered;
+    }
+    async void SetSort(int field,bool? desc=null) {
+        int request=++sortRequest;
+        bool descending=desc??(field==current.Sort && !current.Desc);
+        if(entries.Length>2048) {
+            var source=entries;
+            var path=current.Path;
+            var token=loading.Token;
+            var result=await Task.Run(()=>Order(source,field,descending,path));
+            if(token.IsCancellationRequested || request!=sortRequest) return;
+            if(source==entries) RememberOrder(source,result,field,descending);
+        }
+        current.Desc=descending;
         current.Sort=field;
         ExplorerPreferences.Save(("SortField",current.Sort),("SortDescending",current.Desc?1:0));
         Display(true);
     }
-    void Display(bool preserve=false) {
-        var sorted=entries.ToArray();
-        Files.Sort(sorted,current.Sort,current.Desc);
-        if(current.Path==Files.Home)
-            sorted=sorted.OrderBy(f=>Files.Pins.Contains(f) ? 0 : 1).ToArray();
-        if(current.Mode==Mode.Board && (sorted.Length>0 || empty==EmptyFolderMessage || empty=="Recycle Bin is empty.") && (boardLayout==null || !boardLayout.Saved))
+    void Display(bool preserve=false,BoardLayout prepared=null) {
+        if(entries==partialPage && current.Mode==Mode.Board) entries=Array.Empty<Entry>();
+        var sorted=SortedEntries();
+        if(prepared==null && current.Mode==Mode.Board && (sorted.Length>0 || empty==EmptyFolderMessage || empty=="Recycle Bin is empty.") && (boardLayout==null || !boardLayout.Saved))
             boardLayout=new BoardLayout(current.Path,sorted,files.BoardColumns,page:boardPage);
-        var filtered=current.Mode==Mode.Board ? sorted : sorted.Where(f=>(f.OriginalName??f.Name).IndexOf(current.Filter,StringComparison.CurrentCultureIgnoreCase)>=0).ToArray();
+        if(current.Mode!=Mode.Board && Path.IsPathRooted(current.Path) && !string.IsNullOrWhiteSpace(current.Filter)) {
+            SearchTree(sorted,preserve);
+            return;
+        }
+        CancelSearch();
+        var filtered=current.Mode==Mode.Board || current.Filter.Length==0 ? sorted : Files.Filter(sorted,current.Filter);
+        files.HighlightNames=current.Filter.Length>0 && current.Mode!=Mode.Board?new NameQuery(current.Filter):null;
         files.Show(filtered,current.Mode,current.Sort,current.Desc,entries.Length>0?"No items match your search.":empty,preserve,
             current.Mode==Mode.Board ? boardLayout : null,current.Path==Files.Home);
         if(current.Mode==Mode.Board && current.Filter.Length>0) files.Find(current.Filter);

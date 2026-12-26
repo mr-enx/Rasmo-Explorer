@@ -1,9 +1,11 @@
 import { Document, Packer, TextRun, Paragraph, HeadingLevel, ExternalHyperlink, ImageRun,
   Table, TableRow, TableCell, WidthType, LevelFormat, AlignmentType } from 'docx'
 
+let colors
 function hex(css) {
   if (!css) return undefined
-  const c=document.createElement('canvas').getContext('2d')
+  const c=colors??=document.createElement('canvas').getContext('2d')
+  c.fillStyle='#000000'
   c.fillStyle=css
   return c.fillStyle.slice(1)
 }
@@ -11,7 +13,7 @@ function direction(node) {
   const d=node.attrs?.dir
   if (d==='rtl'||d==='ltr') return d
   const text=(node.content||[]).map(child=>child.text||'').join('')
-  return /^[^\p{L}]*[\u0590-\u08ff]/u.test(text)?'rtl':'ltr'
+  return /[\u0590-\u08ff]/u.test(text.match(/\p{L}/u)?.[0]||'')?'rtl':'ltr'
 }
 function run(node,level) {
   if(node.type==='hardBreak') return new TextRun({break:1})
@@ -41,9 +43,11 @@ async function image(node) {
   const ratio=Math.min(1,620/img.naturalWidth,820/img.naturalHeight)
   const width=Math.max(1,Math.round(img.naturalWidth*ratio)),height=Math.max(1,Math.round(img.naturalHeight*ratio))
   const canvas=document.createElement('canvas')
-  canvas.width=width*2;canvas.height=height*2
+  canvas.width=Math.max(1,Math.min(img.naturalWidth,width*2));canvas.height=Math.max(1,Math.min(img.naturalHeight,height*2))
   canvas.getContext('2d').drawImage(img,0,0,canvas.width,canvas.height)
-  return new Paragraph({children:[new ImageRun({type:'png',data:canvas.toDataURL(),transformation:{width,height}})]})
+  const data=canvas.toDataURL()
+  canvas.width=canvas.height=0
+  return new Paragraph({children:[new ImageRun({type:'png',data,transformation:{width,height}})]})
 }
 
 export async function makeDocx(title,doc) {

@@ -71,8 +71,8 @@ static class Ui
         vertical ? new Border{Width=1,Height=20,Background=Color("484848")}.Space(8,0,8)
                  : new Border{Height=1,Background=Color("404040")}.Space(0,5,0,5);
 
-    static readonly Dictionary<(string,int,DateTime,long),BitmapSource> cache = new();
-    static readonly Queue<(string,int,DateTime,long)> order = new();
+    static readonly PreviewCache cache=new(32,640);
+    internal static void TrimIcons()=>cache.Trim(8*1024*1024);
     public static Grid Icon(Entry file,double size,bool preview=false,bool placeholder=false) {
         var holder = new Grid{Width=size,Height=size,VerticalAlignment=VerticalAlignment.Center};
         var fallback=Glyph(file.Folder?"\uE8B7":"\uE8A5",size*.72,file.Folder?"FFCA50":"D0D0D0");
@@ -81,10 +81,12 @@ static class Ui
         RenderOptions.SetBitmapScalingMode(image,BitmapScalingMode.HighQuality);
         holder.Children.Add(image);
         if(placeholder) return holder;
-        int px = preview ? 256 : size<=20 ? 16 : size<=32 ? 32 : 96;
+        double dpi=Application.Current?.MainWindow is Window window ? VisualTreeHelper.GetDpi(window).DpiScaleX : 1;
+        double pixels=size*dpi;
+        int px = preview ? pixels<=64?96:pixels<=112?128:256 : size<=20 ? 16 : size<=32 ? 32 : 96;
         var key=(file.Path,px,file.Modified,file.Size);
         CancellationTokenSource request=null;
-        if(cache.TryGetValue(key,out var existing)) {
+        if(cache.TryGet(key,out var existing) && existing!=null) {
             image.Source=existing;
             fallback.Visibility=Visibility.Hidden;
         } else {
@@ -93,15 +95,9 @@ static class Ui
                 request=new();
                 var token=request.Token;
                 try {
-                    if(!cache.TryGetValue(key,out var source)) {
-                        source=await Shell.Image(file,px,token);
-                        if(source==null || token.IsCancellationRequested) return;
-                        if(!cache.ContainsKey(key)) {
-                            if(order.Count>=320) cache.Remove(order.Dequeue());
-                            order.Enqueue(key);
-                            cache.Add(key,source);
-                        }
-                    }
+                    if(px>32) await System.Windows.Threading.Dispatcher.Yield(System.Windows.Threading.DispatcherPriority.Background);
+                    var source=(await cache.Get(key,async stop=>(await Shell.Image(file,px,stop),1),token)).image;
+                    if(source==null || token.IsCancellationRequested) return;
                     image.Source=source;
                     if(file.InBin && px>32) {
                         var duration=TimeSpan.FromMilliseconds(160);
@@ -109,8 +105,9 @@ static class Ui
                         fallback.BeginAnimation(UIElement.OpacityProperty,new System.Windows.Media.Animation.DoubleAnimation(1,0,duration));
                     } else fallback.Visibility=Visibility.Hidden;
                 } catch(OperationCanceledException) {} catch(COMException) {} catch(ArgumentException) {}
+                  catch(Exception ex) when(ex is System.IO.IOException or NotSupportedException or UnauthorizedAccessException) {Diagnostics.Record("thumbnail",ex);}
             };
-            holder.Unloaded+=(_,_)=>{request?.Cancel();request=null;};
+            holder.Unloaded+=(_,_)=>{request?.Cancel();request?.Dispose();request=null;};
         }
         return holder;
     }

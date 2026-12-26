@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Windows;
+using System.Threading.Tasks;
 
 namespace Rasmo.Explorer;
 
@@ -15,7 +16,9 @@ record LayoutState((string Path,Cell Cell,CardStyle Style)[] Cards,BoardMark[] M
 sealed partial class BoardLayout
 {
     internal string Key=>file;
+    static readonly Dictionary<string,(Camera View,Task Writer)> pendingCameras=new(StringComparer.OrdinalIgnoreCase);
     public Camera? ReadCamera() {
+        lock(pendingCameras) if(pendingCameras.TryGetValue(file,out var queued)) return queued.View;
         try {
             var source=portable?FolderData.Import(legacy+".view",file+".view"):file+".view";
             using var reader=new BinaryReader(File.OpenRead(source));
@@ -25,6 +28,32 @@ sealed partial class BoardLayout
         return null;
     }
     public void WriteCamera(Camera view) {
+        lock(pendingCameras) {
+            if(pendingCameras.TryGetValue(file,out var queued)) {
+                pendingCameras[file]=(view,queued.Writer);
+                return;
+            }
+            pendingCameras[file]=(view,Task.Run(()=>{
+                while(true) {
+                    Camera latest;
+                    lock(pendingCameras) latest=pendingCameras[file].View;
+                    try {PersistCamera(latest);}
+                    catch(Exception ex) {Diagnostics.Record("camera",ex);}
+                    lock(pendingCameras) {
+                        if(pendingCameras[file].View!=latest) continue;
+                        pendingCameras.Remove(file);
+                        return;
+                    }
+                }
+            }));
+        }
+    }
+    internal static void FinishCameras() {
+        Task[] writers;
+        lock(pendingCameras) writers=pendingCameras.Values.Select(pair=>pair.Writer).ToArray();
+        Task.WaitAll(writers);
+    }
+    void PersistCamera(Camera view) {
         try {
             if(portable) {
                 FolderData.Write(file+".view",stream=>{

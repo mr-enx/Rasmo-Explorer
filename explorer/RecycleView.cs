@@ -37,13 +37,6 @@ sealed partial class Explorer
         return ring;
     }
 
-    async void WarmBin() {
-        if(binSnapshot!=null || binScan!=null || binLifetime.IsCancellationRequested) return;
-        try {await ReadBinAsync();}
-        catch(OperationCanceledException) {}
-        catch(IOException) {} // Retry with visible error handling when the bin opens.
-    }
-
     async Task<Entry[]> ReadBinAsync() {
         if(binScan!=null) return await binScan;
         bool extensions=Files.Extensions;

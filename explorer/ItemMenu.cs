@@ -22,6 +22,7 @@ sealed partial class FileView
         if(file.Path.Length==3 && file.Path[1]==':' && file.Path[2]=='\\' && !groupSelection.Contains(file))
             return DriveTools.Menu((Explorer)owner,file.Path,()=>OpenEntry(file));
         bool editable=CanCut(file);
+        if(!file.Folder) menu.AddCommand("What's using this file?", "\uE72E",()=>FileOwners.Confirm(owner,new[]{file.Path},"",true));
         void Add(string name,string icon,Action action,bool enabled=true) {
             menu.AddCommand(name,icon,()=>{
 
@@ -58,6 +59,8 @@ sealed partial class FileView
             WindowsMenu(items.Where(IsSelected).Select(f=>f.Path).ToArray());
             return menu;
         }
+        if(file.OriginalFolder!=null && owner is Explorer host)
+            Add("Open containing folder","\uE838",()=>host.ShowLocation(file.Path));
         if(file.Folder && Path.GetDirectoryName(file.Path)!=null && owner is Explorer explorer)
             explorer.AddPinCommand(menu,file.Path);
         if(!file.Folder && Files.Same(Path.GetExtension(file.Path),".iso"))
@@ -78,8 +81,18 @@ sealed partial class FileView
     static bool CanCut(Entry file)=>!file.InBin && Path.GetDirectoryName(file.Path)!=null &&
         !Array.Exists(Files.DefaultFolders,p=>Files.Same(p.Path,file.Path));
 
-    internal bool CanCutSelection=>Selected!=null?CanCut(Selected):groupSelection.Count>0 && groupSelection.All(CanCut);
-    internal bool CanDeleteSelection=>Selected!=null?CanRecycle(Selected):groupSelection.Count>0 && groupSelection.All(CanRecycle);
+    bool? cutAllowed,deleteAllowed;
+    internal bool CanCutSelection=>Selected!=null?CanCut(Selected):(cutAllowed??=groupSelection.Count>0 && groupSelection.All(CanCut));
+    internal bool CanDeleteSelection=>Selected!=null?CanRecycle(Selected):(deleteAllowed??=MayRecycleGroup());
+    bool MayRecycleGroup() {
+        if(groupSelection.Count==0) return false;
+        var roots=new System.Collections.Generic.HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach(var item in groupSelection) {
+            if(!CanCut(item)) return false;
+            if(roots.Add(Path.GetPathRoot(item.Path)) && !CanRecycle(item)) return false;
+        }
+        return true;
+    }
     internal void RenameSelection() {
         if(!CanCutSelection) return;
         try {RenameItem(Selected??items.First(IsSelected));}
@@ -147,6 +160,7 @@ sealed partial class FileView
             BatchNames(paths,input.Text);
         foreach(var entry in batch)
             if(visible.TryGetValue(Array.IndexOf(items,entry),out var tile)) MediaCard.Release(tile);
+        if(!FileOwners.Confirm(Window.GetWindow(this),paths,"rename")) return;
         RenamePaths(paths,targets);
         Transferred?.Invoke();
     }

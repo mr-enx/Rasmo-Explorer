@@ -35,7 +35,7 @@ static class Files
     const string Options = @"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced";
     public static bool ShowHidden = (ExplorerPreferences.Read("ShowHidden") ?? (int)Registry.GetValue(Options, "Hidden", 2)) == 1;
     public static bool Extensions = (ExplorerPreferences.Read("ShowExtensions") ?? ((int)Registry.GetValue(Options, "HideFileExt", 1) == 0 ? 1 : 0)) == 1;
-    static readonly bool ShowSystem = (int)Registry.GetValue(Options, "ShowSuperHidden", 0) == 1;
+    internal static readonly bool ShowSystem = (int)Registry.GetValue(Options, "ShowSuperHidden", 0) == 1;
     static string Downloads() => Registry.GetValue(
         @"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders",
         "{374DE290-123F-4565-9164-39C4925E467B}", null) as string
@@ -114,6 +114,13 @@ static class Files
         return entry;
     }).ToArray();
 
+    internal static Entry[] Filter(Entry[] source,string query) {
+        var result=new List<Entry>();
+        var match=new NameQuery(query);
+        foreach(var f in source)
+            if(match.Accept(f.OriginalName??f.Name)) result.Add(f);
+        return result.ToArray();
+    }
     public static void Sort(Entry[] entries,int field,bool descending) {
         Array.Sort(entries,(a,b)=>{
             if(field!=ModifiedSort && a.Folder!=b.Folder) return a.Folder ? -1 : 1;
@@ -125,8 +132,25 @@ static class Files
         });
     }
 
-    public static Entry[] Read(string path, CancellationToken token)
+    internal static Entry FromInfo(FileSystemInfo f,Dictionary<string,string> types,bool showHidden,bool extensions) {
+        bool folder=f is DirectoryInfo;
+        if(folder && Same(f.Name,FolderData.Name)) return null;
+        var flags=f.Attributes;
+        bool hidden=(flags&FileAttributes.Hidden)!=0;
+        if(hidden && (!showHidden || (!ShowSystem && (flags&FileAttributes.System)!=0))) return null;
+        string type="File folder",name=f.Name;
+        if(!folder) {
+            var ext=f.Extension;
+            if(!types.TryGetValue(ext,out type)) types[ext]=type=Shell.TypeName(ext);
+            if(!extensions && name.Length>ext.Length) name=name.Substring(0,name.Length-ext.Length);
+        }
+        return new(f.FullName,name,folder,type,folder?-1:((FileInfo)f).Length,f.LastWriteTime,hidden);
+    }
+    public static Entry[] Read(string path, CancellationToken token)=>ReadFolder(path,token,null);
+    internal static Entry[] ReadFolder(string path,CancellationToken token,Action<Entry[]> preview)
     {
+        bool showHidden=ShowHidden,extensions=Extensions;
+        var started=System.Diagnostics.Stopwatch.StartNew();
         if (path == Home) return Pins.Where(p=>p.Path.Length>0).Concat(Drives()).ToArray();
         if (path == PC) return Drives();
         if (path == Bin) return ShellCommands.BinEntries(token);
@@ -136,17 +160,13 @@ static class Files
         foreach (var f in new DirectoryInfo(path).EnumerateFileSystemInfos()) {
             token.ThrowIfCancellationRequested();
             try {
-                if(f is DirectoryInfo && Same(f.Name,FolderData.Name)) continue;
-                var flags = f.Attributes;
-                bool hidden = flags.HasFlag(FileAttributes.Hidden);
-                if (hidden && (!ShowHidden || (!ShowSystem && flags.HasFlag(FileAttributes.System)))) continue;
-                bool folder = f is DirectoryInfo;
-                string type = "File folder";
-                if (!folder && !types.TryGetValue(f.Extension, out type))
-                    types[f.Extension] = type = Shell.TypeName(f.Extension);
-                string name = !folder && !Extensions && f.Name.Length > f.Extension.Length
-                    ? Path.GetFileNameWithoutExtension(f.Name) : f.Name;
-                result.Add(new(f.FullName,name,folder,type,folder ? -1 : ((FileInfo)f).Length, f.LastWriteTime,hidden));
+                var entry=FromInfo(f,types,showHidden,extensions);
+                if(entry==null) continue;
+                result.Add(entry);
+                if(preview!=null && result.Count>=128 && (result.Count>=4096 || started.ElapsedMilliseconds>=80)) {
+                    preview(result.Take(512).ToArray());
+                    preview=null;
+                }
             } catch (FileNotFoundException) {} catch (DirectoryNotFoundException) {}
               catch (UnauthorizedAccessException) {}
         }
@@ -169,9 +189,17 @@ static class Shell
     }
     [DllImport("shell32.dll",CharSet=CharSet.Unicode)]
     static extern IntPtr SHGetFileInfo(string path,uint attributes,out FileInfo info,uint size,uint flags);
+    static readonly Dictionary<string,(DateTime Until,string Type)> typeNames=new(StringComparer.OrdinalIgnoreCase);
     public static string TypeName(string ext) {
+        var now=DateTime.UtcNow;
+        lock(typeNames) if(typeNames.TryGetValue(ext,out var hit) && hit.Until>now) return hit.Type;
         SHGetFileInfo("file"+ext,0x80,out var info,(uint)Marshal.SizeOf(typeof(FileInfo)),0x410);
-        return string.IsNullOrEmpty(info.Type) ? "File" : info.Type;
+        if(string.IsNullOrEmpty(info.Type)) return "File";
+        lock(typeNames) {
+            if(typeNames.Count>=512) typeNames.Clear();
+            typeNames[ext]=(now.AddMinutes(2),info.Type);
+        }
+        return info.Type;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -185,21 +213,23 @@ static class Shell
     [DllImport("gdi32.dll")] static extern bool DeleteObject(IntPtr bitmap);
 
     // Keep thumbnail handlers off the UI thread, including slow video codecs.
-    static readonly TaskCompletionSource<Dispatcher> worker = new();
-    static Shell() {
+    static readonly Lazy<Task<Dispatcher>> icons=new(StartWorker),thumbnails=new(StartWorker);
+    static Task<Dispatcher> StartWorker() {
+        var worker=new TaskCompletionSource<Dispatcher>(TaskCreationOptions.RunContinuationsAsynchronously);
         var thread = new Thread(() => {
             worker.SetResult(Dispatcher.CurrentDispatcher);
             Dispatcher.Run();
         }) { IsBackground = true };
         thread.SetApartmentState(ApartmentState.STA);
         thread.Start();
+        return worker.Task;
     }
     public static async Task<BitmapSource> Image(Entry file,int size,CancellationToken token) {
         if(size>32 && !file.Folder && ModelPreview.Supports(Path.GetExtension(file.Path).ToLowerInvariant())) {
             try {return (await MediaCard.Thumbnail(file,0,token)).image;}
             catch(Exception ex) when(ex is not OperationCanceledException) {System.Diagnostics.Debug.WriteLine(ex.Message);}
         }
-        var dispatcher = await worker.Task;
+        var dispatcher = await (size<=32?icons:thumbnails).Value;
         return await dispatcher.InvokeAsync(()=>Load(file.Path,size),DispatcherPriority.Background,token);
     }
     static BitmapSource Load(string path,int size) {

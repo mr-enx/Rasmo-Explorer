@@ -31,14 +31,24 @@ function button(parent,label,art,action) {
 }
 function state(text,art=Check){$('state').replaceChildren(icon(art,15),text)}
 function resizeTitle(){title.style.width=Math.max(138,Math.min(410,(title.value.length+2)*10))+'px'}
-function save(){
-  if(!ready) return
-  const data=JSON.stringify({title:title.value,preview:editor.getText().slice(0,200),doc:editor.getJSON()})
-  if(data.length>30000000){state('Document too large to save',X);return}
-  state('Saving…',Save);send('save',{data})
+let dirty=false,saveTimer,deadline,outlineTimer
+function queueSave(){
+  if(!ready)return
+  if(!dirty){dirty=true;state('Saving…',Save);deadline=setTimeout(save,700)}
+  clearTimeout(saveTimer)
+  saveTimer=setTimeout(save,120)
 }
-function flush(){save();send('flush')}
-title.oninput=()=>{resizeTitle();save()}
+function save(){
+  clearTimeout(saveTimer);clearTimeout(deadline)
+  if(!ready || !dirty)return true
+  const doc=editor.state.doc
+  const preview=doc.textBetween(0,Math.min(doc.content.size,400),'\n\n').slice(0,200)
+  const data=JSON.stringify({title:title.value,preview,doc:editor.getJSON()})
+  if(data.length>30000000){state('Document too large to save',X);return false}
+  send('save',{data});dirty=false;return true
+}
+function flush(){if(save())send('flush')}
+title.oninput=()=>{resizeTitle();queueSave()}
 title.onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();editor.commands.focus()}}
 async function download() {
   const initial=key
@@ -261,6 +271,7 @@ window.addEventListener('keydown',e=>{
   if(actions[e.code]){e.preventDefault();actions[e.code]()}
 },true)
 function load(msg){
+  clearTimeout(outlineTimer)
   ready=false
   popup.hidden=true;$('find').hidden=true
   if($('dialog').open)$('dialog').close('cancel')
@@ -279,7 +290,12 @@ function load(msg){
       if(file?.type.startsWith('image/')){insertImage(file);return true}
       return false
     }},
-    onUpdate(){if(ready){save();outline();selection()}},
+    onUpdate(){if(ready){
+      queueSave()
+      clearTimeout(outlineTimer)
+      outlineTimer=setTimeout(()=>{if(ready)outline()},140)
+      selection()
+    }},
     onSelectionUpdate(){if(ready)selection()}
   })
   ready=true
@@ -288,17 +304,18 @@ function load(msg){
   $('ruler').hidden=true
   setZoom('Fit')
   outline();selection();state('Saved on this device')
-  if(!stored)flush()
+  if(!stored){dirty=true;flush()}
   editor.commands.focus('start')
 }
 host.addEventListener('message',({data:msg})=>{
   try{
-    if(msg.action==='load')load(msg)
+    if(msg.action==='drain'){send('drained',{id:msg.id,ok:save()?'yes':'no'});return}
+    if(msg.action==='load'){if(!save())return;load(msg)}
     if(msg.key && msg.key!==key)return
-    if(msg.action==='saved')state('Saved on this device')
+    if(msg.action==='saved' && !dirty)state('Saved on this device')
     if(msg.action==='exported')state('Word document saved')
     if(msg.action==='error')state(msg.message,X)
-    if(msg.action==='hide'){quick.hidden=bubble.hidden=insertTools.hidden=popup.hidden=true;ready=false;editor?.destroy();editor=null}
+    if(msg.action==='hide'){if(!save())return;clearTimeout(outlineTimer);quick.hidden=bubble.hidden=insertTools.hidden=popup.hidden=true;ready=false;editor?.destroy();editor=null}
   }catch(e){state(e.message,X);send('failed',{message:e.message})}
 })
 window.addEventListener('resize',()=>{if(ready && zoom==='Fit')setZoom('Fit')})

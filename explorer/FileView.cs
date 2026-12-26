@@ -25,6 +25,7 @@ sealed partial class FileView : DockPanel
     readonly Dictionary<int,Border> visible = new();
     const double CutOpacity=.42;
     HashSet<string> cutPaths=new(StringComparer.OrdinalIgnoreCase);
+    internal NameQuery HighlightNames;
     public Action<string> Open;
     public Action<string> OpenInTab;
     public Action<int> Sort;
@@ -38,7 +39,7 @@ sealed partial class FileView : DockPanel
     Entry singleSelection,selectionAnchor;
     public Entry Selected {
         get=>singleSelection;
-        private set {selectedAreas.Clear();selectedLinks.Clear();groupSelection.Clear();singleSelection=value;selectionAnchor=value;}
+        private set {cutAllowed=null;deleteAllowed=null;selectedAreas.Clear();selectedLinks.Clear();groupSelection.Clear();singleSelection=value;selectionAnchor=value;}
     }
     public int SelectionCount=>Selected!=null?1:groupSelection.Count;
     bool IsSelected(Entry file)=>Selected==file || groupSelection.Contains(file);
@@ -82,7 +83,10 @@ sealed partial class FileView : DockPanel
                 e.Handled=true;
             }
         };
-        host.Children.Add(map);
+        host.Children.Add(new StackPanel {
+            HorizontalAlignment=HorizontalAlignment.Right,VerticalAlignment=VerticalAlignment.Bottom,
+            Margin=new Thickness(0,0,14,14),Children={Playback.View,map}
+        });
         host.Children.Add(boardTools);
         host.Children.Add(toolbarLayer);
         host.Children.Add(selectionBox);
@@ -95,7 +99,10 @@ sealed partial class FileView : DockPanel
         message.IsHitTestVisible=false;
         host.Children.Add(message.Space(10,20,10));
         Children.Add(host);
-        surface.SizeChanged+=(_,_)=>{CancelGesture();Layout();};
+        surface.SizeChanged+=(_,_)=>{
+            CancelGesture();
+            Layout(reuse:!board && Mode!=Mode.Masonry && !HomeTiles);
+        };
         scroll.ValueChanged+=(_,_)=>{if(!board){ y=-scroll.Value; Render(); }};
         PreviewMouseWheel+=(_,e)=>{
             if(Keyboard.Modifiers==ModifierKeys.Control && ScrollView(e.Delta)) e.Handled=true;
@@ -214,6 +221,8 @@ sealed partial class FileView : DockPanel
                 CancelGesture();
             }
         };
+        surface.TextInput+=JumpByName;
+        GotKeyboardFocus+=(_,e)=>{if(e.NewFocus==this) surface.Focus();};
         surface.KeyDown+=(_,e)=>{
             HideFolderPreview();
             if(surface.IsMouseCaptured) {
@@ -295,6 +304,8 @@ sealed partial class FileView : DockPanel
     }
 
     public void Show(Entry[] files,Mode mode,int sort,bool desc,string emptyMessage,bool preserve,BoardLayout layout,bool isHome=false) {
+        StopMeasurements();
+        typed="";typedAt=default;
         home=isHome;
         driveStart=home ? files.TakeWhile(f=>Files.Pins.Contains(f)).Count() : files.Length;
         HideFolderPreview();
@@ -320,7 +331,7 @@ sealed partial class FileView : DockPanel
         sortColumn=sort;
         descending=desc;
         var previousAnchor=selectionAnchor;
-        SetSelection(preserve ? files.Where(IsSelected).ToArray() : Array.Empty<Entry>());
+        SetSelection(preserve && SelectionCount>0 ? files.Where(IsSelected).ToArray() : Array.Empty<Entry>());
         if(preserve && previousAnchor!=null && Array.IndexOf(files,previousAnchor)>=0)
             selectionAnchor=previousAnchor;
         message.Text=items.Length==0 && !(board && gridLayout!=null && layout.Marks.Count>0) ? emptyMessage : "";
@@ -331,6 +342,13 @@ sealed partial class FileView : DockPanel
         StartHistory();
         if(board && layout!=null) MeasureCards(layout,files);
 
+    }
+    internal void StopMeasurements() {
+        measureRequest?.Cancel();
+        measureRequest?.Dispose();
+        measureRequest=null;
+        measured.Clear();
+        visibleBoardIndices.Clear();
     }
     public void Reset() {
         HideFolderPreview();
@@ -380,7 +398,8 @@ sealed partial class FileView : DockPanel
     void ExtendSelection(int index,ModifierKeys modifiers) {
         var clicked=items[index];
         if(board && modifiers==ModifierKeys.Control) {
-            var files=new HashSet<Entry>(items.Where(IsSelected));
+            var files=new HashSet<Entry>(groupSelection);
+            if(Selected!=null) files.Add(Selected);
             if(!files.Add(clicked)) files.Remove(clicked);
             SetBoardSelection(files.ToArray(),SelectedMarks().ToArray());
             RefreshSelection();
@@ -403,6 +422,7 @@ sealed partial class FileView : DockPanel
                 groupSelection.Add(Selected);
                 singleSelection=null;
             }
+            cutAllowed=null;deleteAllowed=null;
             if(!groupSelection.Add(clicked)) groupSelection.Remove(clicked);
             if(groupSelection.Count==1) Selected=groupSelection.First();
             selectionAnchor=clicked;
@@ -426,7 +446,10 @@ sealed partial class FileView : DockPanel
         if(board && gridLayout!=null) {
             var area=new Rect((box.Left-x)/GridStep,(box.Top-y)/GridStep,box.Width/GridStep,box.Height/GridStep);
             marks=gridLayout.Marks.Where(m=>IntersectsMark(box,m)).ToArray();
-            matches=items.Where(f=>area.IntersectsWith(gridLayout.CardBounds(f.Path))).ToArray();
+            matches=gridLayout.Anchors((int)Math.Floor(area.Left)-CardStyle.Max,
+                    (int)Math.Floor(area.Top)-gridLayout.MaxRows,(int)Math.Ceiling(area.Right),(int)Math.Ceiling(area.Bottom))
+                .Select(gridLayout.At).Where(p=>indices.ContainsKey(p) && area.IntersectsWith(gridLayout.CardBounds(p)))
+                .Select(p=>indices[p]).OrderBy(i=>i).Select(i=>items[i]).ToArray();
         } else {
             matches=visible.Where(pair=>{
                 var tile=pair.Value;
@@ -454,7 +477,7 @@ sealed partial class FileView : DockPanel
         return Color(IsSelected(f) ? (hover?"315D83":"264D70") : hover?"303030":"00191919");
     }
 
-    void Layout() {
+    void Layout(bool reuse=false) {
         CloseNoteMenu();
         cardBar.Visibility=Visibility.Collapsed;
         if(Mode==Mode.Masonry) {LayoutMasonry();return;}
@@ -465,6 +488,7 @@ sealed partial class FileView : DockPanel
             Mode.Content=>(width,66d,44d),Mode.Board=>(TileSize*Zoom,TileSize*Zoom,122*Zoom),
             _=>(width,30d,16d)
         };
+        if(Compact && Mode is Mode.Details or Mode.List or Mode.Small) cellHeight-=6;
         if(HomeTiles) {
             columns=width>=448 ? 2 : 1;
             cellWidth=Math.Min(380,width/columns);
@@ -478,8 +502,12 @@ sealed partial class FileView : DockPanel
         }
         if(!board) {
             cellHeight+=ItemGap-2;
-            surface.Children.Clear();
-            visible.Clear();
+            if(reuse) {
+                foreach(var tile in visible.Values) tile.Width=cellWidth-ItemGap;
+            } else {
+                surface.Children.Clear();
+                visible.Clear();
+            }
             scroll.ViewportSize=surface.ActualHeight;
             if(HomeTiles && driveStart>0) {
                 pinHeading=Text("Pinned",14,"DFDFDF");
@@ -494,11 +522,12 @@ sealed partial class FileView : DockPanel
             scroll.IsEnabled=scroll.Maximum>0;
             y=-scroll.Value;
         }
-        if(Mode==Mode.Details) MakeHeader();
+        if(Mode==Mode.Details && !reuse) MakeHeader();
         Render();
     }
-    static void AddColumns(Grid grid) {
-        foreach(double weight in new[]{.43,.235,.2,.135})
+    internal void RefreshDpi(){if(!board && Mode!=Mode.Masonry) Layout();else InvalidateMeasure();}
+    void AddColumns(Grid grid) {
+        foreach(double weight in Weights)
             grid.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(weight,GridUnitType.Star)});
     }
     void MakeHeader() {
@@ -506,8 +535,12 @@ sealed partial class FileView : DockPanel
         header.ColumnDefinitions.Clear();
         header.Margin=new Thickness(8,0,20,0);
         AddColumns(header);
-        for(int i=0;i<Fields.Length;i++) {
+        for(int i=0;i<Weights.Length;i++) {
             int index=i;
+            if(i==Fields.Length) {
+                var location=Text(items[0].InBin?"Original location":"Folder path",SystemFonts.IconFontSize,"CCCCCC").Space(7);
+                Grid.SetColumn(location,i);header.Children.Add(location);continue;
+            }
             var label=Text(Fields[i],SystemFonts.IconFontSize,"CCCCCC");
             var b=Btn(Row(label,Glyph(sortColumn==i ? descending?"\uE70D":"\uE70E":"",10).Space(10)),()=>Sort(index));
             b.HorizontalContentAlignment=HorizontalAlignment.Left;
@@ -517,6 +550,11 @@ sealed partial class FileView : DockPanel
             sep.HorizontalAlignment=HorizontalAlignment.Right;
             Grid.SetColumn(sep,i);
             header.Children.Add(sep);
+            if(i+1<Weights.Length) {
+                var grip=new Thumb{Width=9,Opacity=0,Cursor=Cursors.SizeWE,HorizontalAlignment=HorizontalAlignment.Right};
+                grip.DragDelta+=(_,e)=>ResizeColumns(index,e.HorizontalChange);
+                Grid.SetColumn(grip,i);header.Children.Add(grip);
+            }
         }
     }
 
@@ -547,7 +585,14 @@ sealed partial class FileView : DockPanel
         int firstCol=Math.Max(0,(int)Math.Floor(-x/cellWidth));
         int endCol=Math.Min(columns,(int)Math.Ceiling((surface.ActualWidth-x)/cellWidth));
         int firstRow=Math.Max(0,(int)Math.Floor(-y/cellHeight));
-        int endRow=Math.Min((int)Math.Ceiling(items.Length/(double)columns),(int)Math.Ceiling((surface.ActualHeight-y)/cellHeight));
+        int rowCount=(items.Length+columns-1)/columns;
+        int endRow=Math.Min(rowCount,(int)Math.Ceiling((surface.ActualHeight-y)/cellHeight));
+        // A single clipped row on each side avoids rebuilding tiles for tiny scrolls.
+        // Leave text-only views and wide grids alone.
+        if(iconSize>=44 && columns<=10) {
+            firstRow=Math.Max(0,firstRow-1);
+            endRow=Math.Min(rowCount,endRow+1);
+        }
         foreach(var i in visible.Keys.ToArray()) {
             if(i%columns>=firstCol && i%columns<endCol && i/columns>=firstRow && i/columns<endRow) continue;
             surface.Children.Remove(visible[i]);
@@ -642,6 +687,9 @@ sealed partial class FileView : DockPanel
         var icon=Icon(f,board?side-(thumbnail?22:58):iconSize,board||iconSize>=44);
         if(thumbnail) {tile.Child=icon;return tile;}
         var name=Text(f.Name,board?15:SystemFonts.IconFontSize);
+        if(!board) HighlightNames?.Highlight(name,f.Name);
+        name.ToolTip=f.Name;
+        name.FlowDirection=f.Name.FirstOrDefault(char.IsLetter) is >= '\u0590' and <= '\u08ff' ? FlowDirection.RightToLeft : FlowDirection.LeftToRight;
         if(board || Mode<=Mode.Medium) {
             var stack=new StackPanel();
             stack.Children.Add(icon.Space(0,board?16:4));
@@ -654,7 +702,19 @@ sealed partial class FileView : DockPanel
             AddColumns(grid);
             var first=new DockPanel();
             Put(first,icon.Space(7,0,8));
-            first.Children.Add(name.Space(0,0,8));
+            string suffix=!f.Folder && Files.Extensions && HighlightNames==null?Path.GetExtension(f.Name):"";
+            if(suffix.Length>0 && suffix.Length<=12 && f.Name.Length>suffix.Length) {
+                name.Text=f.Name.Substring(0,f.Name.Length-suffix.Length);
+                var parts=new Grid();
+                parts.ColumnDefinitions.Add(new ColumnDefinition{Width=GridLength.Auto});
+                parts.ColumnDefinitions.Add(new ColumnDefinition{Width=GridLength.Auto});
+                var extension=Text(suffix,SystemFonts.IconFontSize);
+                Grid.SetColumn(extension,1);
+                parts.Children.Add(name);parts.Children.Add(extension);
+                parts.SizeChanged+=(_,_)=>name.MaxWidth=Math.Max(0,parts.ActualWidth-extension.ActualWidth);
+                parts.ClipToBounds=true;
+                first.Children.Add(parts.Space(0,0,8));
+            } else first.Children.Add(name.Space(0,0,8));
             grid.Children.Add(first);
             string[] fields={f.DateText,f.Type,f.SizeText};
             for(int j=0;j<3;j++) {
@@ -662,6 +722,11 @@ sealed partial class FileView : DockPanel
                 if(j==2) label.TextAlignment=TextAlignment.Right;
                 Grid.SetColumn(label,j+1);
                 grid.Children.Add(label);
+            }
+            if(BinColumns) {
+                var path=Text(f.OriginalFolder??"",SystemFonts.IconFontSize,"CFCFCF").Space(7,0,8);
+                path.ToolTip=f.OriginalFolder;
+                Grid.SetColumn(path,4);grid.Children.Add(path);
             }
             tile.Child=grid;
         } else {

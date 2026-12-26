@@ -192,6 +192,7 @@ sealed partial class FileView
         var paths=items.Where(IsSelected).Select(f=>f.Path).ToArray();
         foreach(var pair in visible)
             if(IsSelected(items[pair.Key])) MediaCard.Release(pair.Value);
+        if(!FileOwners.Confirm(Window.GetWindow(this),paths,"move")) return;
         try {MoveFiles(paths,folder.Path);RecordMove(paths,paths.Select(p=>Path.Combine(folder.Path,Path.GetFileName(p))).ToArray());}
         catch(Exception ex) when(ex is IOException or UnauthorizedAccessException or ArgumentException) {
             MessageBox.Show(Window.GetWindow(this),ex.Message,"Move items",MessageBoxButton.OK,MessageBoxImage.Warning);
@@ -258,9 +259,12 @@ sealed partial class BoardLayout
         foreach(var card in state.Cards) {
             if(paths.Contains(card.Path) && At(Shift(card.Cell)) is string other && !paths.Contains(other)) return false;
         }
-        var cards=state.Cards.Select(c=>paths.Contains(c.Path)?(c.Path,Shift(c.Cell),c.Style):c).ToArray();
-        var marks=state.Marks.Select(m=>m.Width>0 && areas.Contains(m.End)?m with {Start=Shift(m.Start)}:m).ToArray();
-        Apply(new LayoutState(cards,marks));
+        foreach(var path in paths) if(positions.TryGetValue(path,out var at)) RemoveAnchor(at);
+        foreach(var card in state.Cards) if(paths.Contains(card.Path)) Place(card.Path,Shift(card.Cell));
+        for(int i=0;i<state.Marks.Length;i++) {
+            var mark=state.Marks[i];
+            if(mark.Width>0 && areas.Contains(mark.End)) Marks[i]=mark with {Start=Shift(mark.Start)};
+        }
         return true;
     }
 }

@@ -39,6 +39,84 @@ static class FolderData
         }
     }
 
+    // Compare the exact bytes that were read, even on filesystems with coarse timestamps.
+    internal static string Stamp(Stream stream) {
+        using var sha=SHA256.Create();
+        var value=Convert.ToBase64String(sha.ComputeHash(stream));
+        stream.Position=0;
+        return value;
+    }
+    internal static string Stamp(string path) {
+        Check(path);
+        try {
+            using var input=File.Open(path,FileMode.Open,FileAccess.Read,FileShare.Read|FileShare.Delete);
+            return Stamp(input);
+        } catch(FileNotFoundException) {return null;}
+          catch(DirectoryNotFoundException) {return null;}
+    }
+    internal sealed class Conflict : IOException {
+        internal Conflict():base("Another window changed this file. Reload before editing again.") {}
+    }
+    static FileStream Gate(string path)=>new(path+".writing",FileMode.CreateNew,FileAccess.Write,FileShare.None,1,FileOptions.DeleteOnClose);
+
+    // Publish a tiny journal only after the data is complete. If the process
+    // dies during replacement, replay only against the exact previous revision.
+    internal static void Recover(string path) {
+        var marker=path+".resume";
+        if(!File.Exists(marker)) return;
+        Check(marker);
+        using var gate=Gate(path);
+        if(!File.Exists(marker)) return;
+        if(new FileInfo(marker).Length>140) throw new InvalidDataException("Invalid recovery record.");
+        var record=File.ReadAllText(marker).Split('|');
+        if(record.Length!=3 || !Guid.TryParseExact(record[0],"N",out _))
+            throw new InvalidDataException("Invalid recovery record.");
+        var temp=path+"."+record[0]+".tmp";
+        var expected=Stamp(path);
+        if(expected==record[2]) {TryDelete(marker);return;}
+        if((expected??"")!=record[1] || Stamp(temp)!=record[2])
+            throw new IOException("An interrupted save could not be verified. The existing file was preserved.");
+        if(expected==null) File.Move(temp,path);
+        else File.Replace(temp,path,null);
+        TryDelete(marker);
+    }
+    internal static string Commit(string path,string temp,string expected) {
+        var next=Stamp(temp);
+        using var gate=Gate(path);
+        if(Stamp(path)!=expected) throw new Conflict();
+        if(next==expected) {File.Delete(temp);return next;}
+        var marker=path+".resume";
+        var journal=temp+".resume";
+        string id=temp.Substring(path.Length+1,32);
+        try {
+            using(var output=File.Open(journal,FileMode.CreateNew,FileAccess.Write,FileShare.None)) {
+                var bytes=Encoding.ASCII.GetBytes(id+"|"+expected+"|"+next);
+                output.Write(bytes,0,bytes.Length);
+                output.Flush(true);
+            }
+            File.Move(journal,marker);
+            try {
+                if(expected==null) File.Move(temp,path);
+                else File.Replace(temp,path,null);
+            } finally {TryDelete(marker);}
+        } finally {TryDelete(journal);}
+        return next;
+    }
+    static void TryDelete(string path) {
+        try {File.Delete(path);} catch(IOException) {} catch(UnauthorizedAccessException) {}
+    }
+    internal static string SaveText(string path,string data,string expected) {
+        Prepare(path);
+        var temp=path+"."+Guid.NewGuid().ToString("N")+".tmp";
+        try {
+            using(var output=new FileStream(temp,FileMode.CreateNew,FileAccess.Write,FileShare.None)) {
+                using(var writer=new StreamWriter(output,new UTF8Encoding(false),4096,true)) writer.Write(data);
+                output.Flush(true);
+            }
+            return Commit(path,temp,expected);
+        } finally {try {File.Delete(temp);} catch(IOException) {} catch(UnauthorizedAccessException) {}}
+    }
+
     // Migrate once. Retain the originals, but don't attach them to a new folder reusing the old address.
     internal static string Import(string legacy,string path,bool board=false,bool migrate=true) {
         Check(path);
@@ -83,7 +161,7 @@ static class FolderData
             return n;
         }
         int v=r.ReadInt32();
-        if(v<1 || v>7) throw new InvalidDataException();
+        if(v<1 || v>11) throw new InvalidDataException();
         w.Write(v+10);
         for(int i=Count();i>0;i--) {
             w.Write(Encode(r.ReadString()));
@@ -96,7 +174,13 @@ static class FolderData
             var text=r.ReadString();
             w.Write(kind is "Line" or "Arrow"?Encode(text):text);
             w.Write(Encode(r.ReadString()));
-            if(kind=="Note" && v>=6) Copy(v>=7?4:2);
+            if(v>=10 && kind=="Arrow") Copy(2);
+            if(v>=9 && kind=="Frame") Copy(1);
+            if(kind=="Note") {
+                if(v>=11) Copy(16);
+                if(v>=6) Copy(v>=7?4:2);
+                if(v>=8) w.Write(r.ReadString());
+            }
         }
         if(input.Position!=input.Length) throw new InvalidDataException();
     }

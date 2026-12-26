@@ -14,8 +14,12 @@ namespace Rasmo.Explorer;
 sealed class NoteBox:RichTextBox {
     public static readonly FontFamily Mono=new("Consolas");
     public static readonly Brush Marker=Color("CF912F");
-    public NoteBox(BoardMark mark) {
+    public override void OnApplyTemplate() {
+        base.OnApplyTemplate();
+        // RichTextBox adds horizontal page padding when it attaches its template.
         Document.PagePadding=new Thickness(0);
+    }
+    public NoteBox(BoardMark mark) {
         var p=new Paragraph{Margin=new Thickness(0)};
         Document.Blocks.Clear();
         Document.Blocks.Add(p);

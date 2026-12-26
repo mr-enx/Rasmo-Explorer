@@ -81,6 +81,7 @@ sealed partial class FileView
             if(visible.TryGetValue(moving,out var tile)) MediaCard.Release(tile);
             CancelGesture();
             try {
+                if(!FileOwners.Confirm(Window.GetWindow(this),new[]{path},"move")) return;
                 Transfer(path,folder);
                 RecordMove(new[]{path},new[]{Path.Combine(folder,Path.GetFileName(path))});
                 Transferred?.Invoke();
@@ -126,16 +127,43 @@ sealed partial class FileView
 
     readonly HashSet<string> measured=new(StringComparer.OrdinalIgnoreCase);
     bool pendingLayout;
+    readonly HashSet<int> visibleBoardIndices=new();
+    System.Threading.CancellationTokenSource measureRequest;
     async void MeasureCards(BoardLayout layout,Entry[] files) {
         measured.Clear();
-        foreach(var f in files) {
-            if(f.Folder || f.Size==0 || !MediaCard.Renders(f)) continue;
-            double ratio=await System.Threading.Tasks.Task.Run(()=>MediaCard.Aspect(f));
-            if(gridLayout!=layout || items!=files) return;
-            if(ratio<=0) continue;
-            measured.Add(f.Path);
-            if(layout.SetRatio(f.Path,ratio)) QueueLayout();
-        }
+        measureRequest=new();
+        var token=measureRequest.Token;
+        var first=new HashSet<int>(visible.Keys);
+        var order=first.Concat(Enumerable.Range(0,files.Length).Where(i=>!first.Contains(i)));
+        try {
+            using var pending=order.GetEnumerator();
+            bool more=true;
+            while(more) {
+                while(!token.IsCancellationRequested && (!IsVisible || Window.GetWindow(this)?.WindowState==WindowState.Minimized))
+                    await System.Threading.Tasks.Task.Delay(300,token);
+                var batch=await System.Threading.Tasks.Task.Run(async ()=>{
+                    var found=new List<(string Path,double Ratio)>();
+                    var clock=System.Diagnostics.Stopwatch.StartNew();
+                    for(int i=0;i<256 && clock.ElapsedMilliseconds<80;i++) {
+                        token.ThrowIfCancellationRequested();
+                        if(!pending.MoveNext()) {more=false;break;}
+                        var f=files[pending.Current];
+                        if(f.Folder || f.Size==0 || !MediaCard.Renders(f)) continue;
+                        var ratio=await MediaCard.Aspect(f);
+                        if(ratio>0) found.Add((f.Path,ratio));
+                    }
+                    return found;
+                },token);
+                if(token.IsCancellationRequested || gridLayout!=layout || items!=files) return;
+                bool changed=false;
+                foreach(var result in batch) {
+                    measured.Add(result.Path);
+                    changed|=layout.SetRatio(result.Path,result.Ratio);
+                }
+                if(changed) QueueLayout();
+            }
+        } catch(OperationCanceledException) {}
+          catch(Exception ex) {Diagnostics.Record("card-size",ex);}
     }
     void PreviewRatio(BoardLayout layout,Entry f,double ratio) {
         if(layout==gridLayout && !measured.Contains(f.Path) && layout.SetRatio(f.Path,ratio)) QueueLayout();
@@ -144,7 +172,7 @@ sealed partial class FileView
         if(pendingLayout) return;
         pendingLayout=true;
         // Batch metadata updates and keep positions stable throughout a drag.
-        do { await System.Threading.Tasks.Task.Delay(60); } while(transforming || moving>=0);
+        do { await System.Threading.Tasks.Task.Delay(items.Length>5000?220:60); } while(transforming || moving>=0);
         pendingLayout=false;
         if(!board || gridLayout==null) return;
         if(!gridLayout.Saved) {
@@ -261,7 +289,8 @@ sealed partial class FileView
             RenderExtras();
             return;
         }
-        var needed=new HashSet<int>();
+        var needed=visibleBoardIndices;
+        needed.Clear();
         Cell source=moving<0 ? default : gridLayout[items[moving].Path];
         void Draw(Cell cell,string path) {
             if(path==null || !indices.TryGetValue(path,out int i)) return;
@@ -286,7 +315,9 @@ sealed partial class FileView
             }
             double scale=Zoom;
             if(tile.RenderTransform.Value.M11!=scale) {
-                tile.RenderTransform=new ScaleTransform(scale,scale);
+                if(tile.RenderTransform is ScaleTransform transform && !transform.IsFrozen)
+                    transform.ScaleX=transform.ScaleY=scale;
+                else tile.RenderTransform=new ScaleTransform(scale,scale);
                 if(tile.Tag is MediaCard.VideoControls video) video.SetZoom(scale);
             }
             bool highlight=active || IsSelected(items[i]);
@@ -309,6 +340,7 @@ sealed partial class FileView
         }
         foreach(int i in visible.Keys.ToArray()) {
             if(needed.Contains(i)) continue;
+            MediaCard.Release(visible[i]);
             surface.Children.Remove(visible[i]);
             visible.Remove(i);
         }

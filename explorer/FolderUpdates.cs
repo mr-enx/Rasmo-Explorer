@@ -25,15 +25,40 @@ sealed partial class Explorer
             loading?.Cancel();
             binLifetime.Cancel();
         };
-        Activated+=(_,_)=>RequestUpdate();
+        StateChanged+=(_,_)=>{
+            if(WindowState==System.Windows.WindowState.Minimized) folderTimer.Stop();
+            else if(current!=null) folderTimer.Start();
+        };
+        Activated+=(_,_)=>{if(watcher==null || DateTime.UtcNow>=nextCheck) RequestUpdate();};
     }
-    void RequestUpdate()=>Interlocked.Exchange(ref pendingReads,1);
+    readonly object updateLock=new();
+    readonly HashSet<string> changedPaths=new(StringComparer.OrdinalIgnoreCase);
+    bool rescan;
+    void RequestUpdate() {
+        lock(updateLock) {rescan=true;pendingReads=1;}
+    }
+    static Entry[] PatchChanges(string path,Entry[] previous,string[] paths,CancellationToken token) {
+        var pending=new HashSet<string>(paths,StringComparer.OrdinalIgnoreCase);
+        var types=new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
+        var next=(Entry[])previous.Clone();
+        for(int i=0;i<next.Length && pending.Count!=0;i++) {
+            var old=next[i];
+            if(!pending.Remove(old.Path)) continue;
+            token.ThrowIfCancellationRequested();
+            FileSystemInfo info=old.Folder?new DirectoryInfo(old.Path):new FileInfo(old.Path);
+            if(!info.Exists) return Files.Read(path,token);
+            var entry=Files.FromInfo(info,types,Files.ShowHidden,Files.Extensions);
+            if(entry==null) return Files.Read(path,token);
+            next[i]=entry;
+        }
+        return pending.Count==0?next:Files.Read(path,token);
+    }
     void WatchFolder(string path) {
         watcher?.Dispose();
         watcher=null;
         initialRead=true;
         nextCheck=DateTime.UtcNow.AddSeconds(12);
-        Interlocked.Exchange(ref pendingReads,0);
+        lock(updateLock) {pendingReads=0;changedPaths.Clear();rescan=false;}
         folderTimer.Start();
         if(path==Files.Home || path==Files.PC || path==Files.Bin) return;
         try {
@@ -50,28 +75,51 @@ sealed partial class Explorer
         } catch(Exception ex) when(ex is IOException or ArgumentException or UnauthorizedAccessException or System.ComponentModel.Win32Exception) {
             watcher?.Dispose();
             watcher=null;
+            Diagnostics.Record("folder-watch",ex);
         }
     }
     void FolderEvent(object sender,FileSystemEventArgs change) {
-        if(!Files.Same(change.Name,FolderData.Name) || change is RenamedEventArgs) RequestUpdate();
+        if(sender!=watcher || (Files.Same(change.Name,FolderData.Name) && change is not RenamedEventArgs)) return;
+        lock(updateLock) {
+            if(change.ChangeType!=WatcherChangeTypes.Changed || changedPaths.Count>=64) rescan=true;
+            else changedPaths.Add(change.FullPath);
+            pendingReads=1;
+        }
     }
     bool DeferUpdate=>initialRead || copying || !IsEnabled || activeDocument!=null ||
         files.BoardGestureActive || files.TypingNote || files.TypingFrame ||
         Mouse.Captured!=null || menu?.IsOpen==true;
     async void CheckFolder() {
         if(current==null || refreshRunning || DeferUpdate) return;
-        if(Interlocked.Exchange(ref pendingReads,0)==0 && DateTime.UtcNow<nextCheck) return;
+        if(WindowState==System.Windows.WindowState.Minimized) return;
+        string[] changes;
+        lock(updateLock) {
+            if(pendingReads==0 && DateTime.UtcNow<nextCheck) return;
+            changes=rescan || DateTime.UtcNow>=nextCheck ? Array.Empty<string>() : changedPaths.ToArray();
+            changedPaths.Clear();pendingReads=0;rescan=false;
+        }
         var path=current.Path;
         var token=loading.Token;
         refreshRunning=true;
         nextCheck=DateTime.UtcNow.AddSeconds(path==Files.Bin?12:watcher==null?4:30);
         try {
-            var result=path==Files.Bin ? await ReadBinAsync() : await Task.Run(()=>Files.Read(path,token),token);
+            var previous=entries;
+            var field=current.Sort;
+            var desc=current.Desc;
+            var bin=path==Files.Bin ? await ReadBinAsync() : null;
+            var data=await Task.Run(()=>{
+                var list=bin??(changes.Length==0?Files.Read(path,token):PatchChanges(path,previous,changes,token));
+                token.ThrowIfCancellationRequested();
+                bool same=previous.Length==list.Length && (previous.SequenceEqual(list) ||
+                    new HashSet<Entry>(previous).SetEquals(list));
+                return (list,same,order:same?null:Order(list,field,desc,path));
+            },token);
+            var result=data.list;
             if(token.IsCancellationRequested) return;
-            if(DeferUpdate) {RequestUpdate();return;}
+            if(DeferUpdate || previous!=entries) {RequestUpdate();return;}
             var emptyMessage=path==Files.Bin?"Recycle Bin is empty.":EmptyFolderMessage;
-            if(entries.Length==result.Length && new HashSet<Entry>(entries).SetEquals(result) &&
-                (result.Length!=0 || empty==emptyMessage)) return;
+            if(data.same && (result.Length!=0 || empty==emptyMessage)) return;
+            RememberOrder(result,data.order??result,field,desc);
             entries=result;
             empty=emptyMessage;
             if(path==Files.PC || path==Files.Home) {
@@ -83,6 +131,7 @@ sealed partial class Explorer
             UpdateSelection();
         } catch(OperationCanceledException) {}
           catch(Exception ex) when(ex is IOException or UnauthorizedAccessException or ArgumentException) {
+            if(!token.IsCancellationRequested && changes.Length>0) {RequestUpdate();return;}
             if(!token.IsCancellationRequested && path==Files.Bin) {status.Text=ex.Message;return;}
             if(!token.IsCancellationRequested && (entries.Length>0 || empty==EmptyFolderMessage)) {
                 entries=Array.Empty<Entry>();
@@ -120,10 +169,12 @@ sealed partial class FileView
     internal void RefreshVisible(Action display) {
         var camera=CurrentView;
         var offset=scroll.Value;
-        var paths=new HashSet<string>(items.Where(IsSelected).Select(f=>f.Path),StringComparer.OrdinalIgnoreCase);
+        var paths=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if(Selected!=null) paths.Add(Selected.Path);
+        else foreach(var f in groupSelection) paths.Add(f.Path);
         var marks=board?SelectedMarks().ToArray():Array.Empty<BoardMark>();
         display();
-        var selected=items.Where(f=>paths.Contains(f.Path)).ToArray();
+        var selected=paths.Count==0?Array.Empty<Entry>():items.Where(f=>paths.Contains(f.Path)).ToArray();
         if(board && gridLayout!=null) {
             SetBoardSelection(selected,gridLayout.Marks.Where(m=>marks.Contains(m)).ToArray());
             SetCamera(camera);

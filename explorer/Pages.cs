@@ -24,6 +24,7 @@ sealed partial class Explorer
     readonly ScrollViewer pageScroll=new(){MaxHeight=360,VerticalScrollBarVisibility=ScrollBarVisibility.Auto};
     List<FolderPage> pages=new();
     readonly Dictionary<string,bool> boardPageContents=new();
+    Entry[] boardStatusEntries;
     string boardPage="",pageFolder;
     CancellationTokenSource previews;
     Border documentPreview;
@@ -48,12 +49,14 @@ sealed partial class Explorer
         Closed+=(_,_)=>previews?.Cancel();
     }
 
+    string pageStamp;
     void LoadPages() {
         previews?.Cancel();
         detailSearch.Clear();
         pageList.Children.Clear();
         pagePanel.Visibility=Visibility.Collapsed;
-        if(!Files.Same(pageFolder??"",current.Path)) boardPage="";
+        if(!Files.Same(pageFolder??"",current.Path)) boardPage=current.Page;
+        pageStamp=null;
         pageFolder=current.Path;
         pages=new();
         boardPageContents.Clear();
@@ -65,7 +68,9 @@ sealed partial class Explorer
         }
         try {
             FolderData.Check(PageIndex);
-            bool indexed=File.Exists(PageIndex);
+            FolderData.Recover(PageIndex);
+            pageStamp=FolderData.Stamp(PageIndex);
+            bool indexed=pageStamp!=null;
             if(indexed) pages=json.Deserialize<List<FolderPage>>(File.ReadAllText(PageIndex));
             if(pages==null || pages.Any(p=>p==null || string.IsNullOrWhiteSpace(p.Name) ||
                 (p.Id!="" && !Guid.TryParseExact(p.Id,"N",out _))) ||
@@ -87,10 +92,7 @@ sealed partial class Explorer
 
     bool SavePages(List<FolderPage> updated) {
         try {
-            FolderData.Write(PageIndex,stream=>{
-                using var writer=new StreamWriter(stream);
-                writer.Write(json.Serialize(updated));
-            });
+            pageStamp=FolderData.SaveText(PageIndex,json.Serialize(updated),pageStamp);
             pages=updated;
             boardPageContents.Clear();
             return true;
@@ -127,6 +129,7 @@ sealed partial class Explorer
         var remaining=pages.Where(p=>p!=page).ToList();
         if(!remaining.Any(p=>!p.Doc)) remaining.Insert(0,new(){Id=Guid.NewGuid().ToString("N"),Name="Board"});
         try {
+            if(saving!=null) CompleteSave();
             FolderData.Check(path);
             if(!SavePages(remaining)) return;
             File.Delete(path);
@@ -140,6 +143,7 @@ sealed partial class Explorer
         if(page.Doc) {
             var key=DocumentKey(pageFolder)+page.Id;
             opened.Remove(key);
+            documentStamps.Remove(key);
             drafts.Remove(key);
             if(activeDocument==key) {OpenPage(pages.First(p=>!p.Doc && p.Id==boardPage));return;}
         } else if(boardPage==page.Id) {
@@ -168,8 +172,7 @@ sealed partial class Explorer
         previews=new();
         pagePanel.Visibility=Visibility.Visible;
         pageList.Children.Clear();
-        var all=entries.ToArray();
-        Files.Sort(all,current.Sort,current.Desc);
+        var all=SortedEntries();
         foreach(var page in pages) {
             bool selected=page.Doc?activeDocument!=null && documentPage==page.Id:
                 activeDocument==null && current.Mode==Mode.Board && boardPage==page.Id;
@@ -231,14 +234,29 @@ sealed partial class Explorer
             };
             card.Children.Add(name.Space(0,3));
             pageList.Children.Add(row);
-            PreviewPage(frame,page,all,previews.Token);
+            var token=previews.Token;
+            bool queued=false;
+            void OnVisible(object sender,EventArgs args) {
+                if(token.IsCancellationRequested || queued) {frame.LayoutUpdated-=OnVisible;return;}
+                if(!frame.IsVisible || !frame.IsDescendantOf(pageScroll)) return;
+                double y=frame.TranslatePoint(new Point(),pageScroll).Y;
+                if(y>pageScroll.ActualHeight+120 || y < -230) return;
+                queued=true;
+                frame.LayoutUpdated-=OnVisible;
+                PreviewPage(frame,page,all,token);
+            }
+            frame.LayoutUpdated+=OnVisible;
+            frame.Unloaded+=(_,_)=>frame.LayoutUpdated-=OnVisible;
         }
     }
 
     void UpdateFolderBoardStatus() {
-        if(entries.Length>0) boardPageContents.Clear();
+        if(boardStatusEntries!=entries) {
+            boardStatusEntries=entries;
+            boardPageContents.Clear();
+        }
         if(current==null || !Files.Same(current.Path,pageFolder) || !Path.IsPathRooted(pageFolder) ||
-            activeDocument!=null || entries.Length>0 || empty!=EmptyFolderMessage) {
+            activeDocument!=null || empty!=EmptyFolderMessage) {
             folderBoardStatus.Visibility=Visibility.Collapsed;
             return;
         }
@@ -249,7 +267,7 @@ sealed partial class Explorer
             if(page.Id==boardPage && boardLayout!=null)
                 boardPageContents[page.Id]=boardLayout.Error==null && boardLayout.Marks.Count>0;
             else if(!boardPageContents.ContainsKey(page.Id)) {
-                var layout=new BoardLayout(pageFolder,Array.Empty<Entry>(),files.BoardColumns,page:page.Id,migrate:false);
+                var layout=new BoardLayout(pageFolder,entries,files.BoardColumns,page:page.Id,inspectOnly:true);
                 boardPageContents[page.Id]=layout.Error==null && layout.Marks.Count>0;
             }
             hasBoardItems|=boardPageContents[page.Id];
@@ -287,7 +305,7 @@ sealed partial class Explorer
                 frame.Child=label.Space(14,10,14,8);
             } else {
                 var result=await Task.Run(()=>{
-                    var layout=new BoardLayout(folder,all,columns,page:page.Id);
+                    var layout=new BoardLayout(folder,all,columns,null,page.Id,false,true);
                     return (layout,image:FileView.Overview(layout,all,cancel));
                 },cancel);
                 if(cancel.IsCancellationRequested || all.Length==0 && result.layout.Marks.Count==0) return;

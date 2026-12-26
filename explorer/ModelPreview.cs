@@ -1,6 +1,7 @@
 using System;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
@@ -30,11 +31,29 @@ static class ModelPreview
         return image;
     }
 
+    static int cleaned;
+    static void Prune() {
+        if(Interlocked.Exchange(ref cleaned,1)!=0 || !Directory.Exists(root)) return;
+        try {
+            var directory=new DirectoryInfo(root);
+            if((directory.Attributes&FileAttributes.ReparsePoint)!=0 ||
+               (directory.Parent.Attributes&FileAttributes.ReparsePoint)!=0) return;
+            long total=0;
+            foreach(var file in directory.EnumerateFiles("*.png").OrderByDescending(f=>f.LastWriteTimeUtc)) {
+                if(file.Name.Length!=68 || !file.Name.Take(64).All(Uri.IsHexDigit) ||
+                   (file.Attributes&FileAttributes.ReparsePoint)!=0) continue;
+                total+=file.Length;
+                if(total>128L*1024*1024 || file.LastWriteTimeUtc<DateTime.UtcNow.AddDays(-90)) file.Delete();
+            }
+        } catch(Exception ex) when(ex is IOException or UnauthorizedAccessException) {Debug.WriteLine(ex.Message);}
+    }
     // Only queue visible models. Once started, finish the small PNG even if the tile unloads.
     internal static async Task<BitmapSource> Load(Entry file,CancellationToken token) {
         await worker.WaitAsync(token).ConfigureAwait(false);
         try {
             return await Task.Run(()=> {
+                Prune();
+                token.ThrowIfCancellationRequested();
                 string path=CachePath(file);
                 if(File.Exists(path)) {
                     try {return Decode(path);}

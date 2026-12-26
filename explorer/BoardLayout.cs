@@ -170,17 +170,23 @@ sealed partial class BoardLayout
     public int Revision {get;private set;}
     public string Error {get;private set;}
 
-    public BoardLayout(string folder,Entry[] all,int columns,string storage=null,string page="",bool migrate=true) {
+    readonly Dictionary<string,(Cell Cell,CardStyle Style)> hiddenCards=new(StringComparer.OrdinalIgnoreCase);
+    readonly List<BoardMark> hiddenLinks=new();
+    string stamp;
+    public BoardLayout(string folder,Entry[] all,int columns,string storage=null,string page="",bool inspectOnly=false)
+        :this(folder,all,columns,storage,page,inspectOnly,false) {}
+    internal BoardLayout(string folder,Entry[] all,int columns,string storage,string page,bool inspectOnly,bool preview) {
         entries=all;initialColumns=columns;
         portable=storage==null && folder!=Files.Home && folder!=Files.PC && Path.IsPathRooted(folder);
         legacy=Path.Combine(storage??Path.Combine(FolderData.Root,"Boards"),FolderData.Hash(folder)+page+".grid");
         file=portable?FolderData.PathFor(folder,"board"+page+".grid"):legacy;
-        var paths=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach(var f in all) paths.Add(f.Path);
         try {
-            var source=portable?FolderData.Import(legacy,file,true,migrate):file;
+            if(!inspectOnly && !preview) FolderData.Recover(file);
+            var source=portable?FolderData.Import(legacy,file,true,migrate:!inspectOnly && !preview):file;
             if(File.Exists(source)) {
+                var paths=new HashSet<string>(all.Select(f=>f.Path),StringComparer.OrdinalIgnoreCase);
                 using var reader=new BinaryReader(File.Open(source,FileMode.Open,FileAccess.Read,FileShare.Read|FileShare.Delete));
+                if(!inspectOnly && !preview && source==file) stamp=FolderData.Stamp(reader.BaseStream);
                 int version=reader.ReadInt32();
                 bool relative=portable && source==file;
                 if(relative) version-=10;
@@ -188,19 +194,27 @@ sealed partial class BoardLayout
                 if(version<1 || version>11) throw new InvalidDataException();
                 int count=reader.ReadInt32();
                 if(count<0) throw new InvalidDataException();
+                bool offsets=version>=5;
+                // Early frame/arrow writers omitted the offset pair if there were no notes.
+                // Accept that encoding only when the entire record stream validates.
+                if(version is 9 or 10 && count>0 && WithoutOffsets(reader,count,version)) offsets=false;
                 for(int i=0;i<count;i++) {
                     string path=Resolve(reader.ReadString());
                     var cell=new Cell(reader.ReadInt32(),reader.ReadInt32());
-                    if(version>=5) cell=cell.ReadLegacyOffset(reader);
+                    if(offsets) cell=cell.ReadLegacyOffset(reader);
                     if(version==1) cell=new Cell(cell.Column*Span,cell.Row*Span);
                     var style=version>=3 ? new CardStyle(reader.ReadInt32(),reader.ReadInt32()) : CardStyle.Default;
-                    if(paths.Contains(path) && !positions.ContainsKey(path)) {
+                    if(!inspectOnly && paths.Contains(path) && !positions.ContainsKey(path)) {
                         if(style.Valid) styles[path]=style;
                         if(!occupied.ContainsKey(cell)) Place(path,cell);
+                    } else if(!inspectOnly && !preview && !paths.Contains(path) && portable &&
+                              (File.Exists(path) || Directory.Exists(path))) {
+                        hiddenCards[path]=(cell,style.Valid?style:CardStyle.Default);
                     }
                 }
                 if(version>=4) {
                     int marks=reader.ReadInt32();
+                    if(marks<0) throw new InvalidDataException();
                     for(int i=0;i<marks;i++) {
                         var m=new BoardMark(reader.ReadString(),new(reader.ReadInt32(),reader.ReadInt32()),
                             reader.ReadInt32(),reader.ReadInt32(),reader.ReadString(),Resolve(reader.ReadString()));
@@ -238,16 +252,30 @@ sealed partial class BoardLayout
                             Marks.Add(m);
                         } else if(m.Kind is "Line" or "Arrow") Marks.Add(m with {Kind="Arrow"});
                     }
-                    Marks.RemoveAll(m=>m.Kind=="Arrow" && (!paths.Contains(m.Text) || !paths.Contains(m.End)));
+                    Marks.RemoveAll(m=>{
+                        if(m.Kind!="Arrow" || (paths.Contains(m.Text) && paths.Contains(m.End))) return false;
+                        if((paths.Contains(m.Text) || hiddenCards.ContainsKey(m.Text)) &&
+                           (paths.Contains(m.End) || hiddenCards.ContainsKey(m.End))) hiddenLinks.Add(m);
+                        return true;
+                    });
                 }
+                if(reader.BaseStream.Position!=reader.BaseStream.Length) throw new InvalidDataException();
                 Saved=true;
                 if(source!=file) CameraError="Layout is local only. Check folder permissions and refresh.";
             }
         } catch(Exception ex) when(ex is IOException or UnauthorizedAccessException or InvalidDataException or FormatException) {
+            Diagnostics.Record("board-read",ex);
             Error="Could not read the saved layout. Changes will not be saved.";
         }
 
+        if(inspectOnly) return;
+
         // Fill holes only after all persisted items have claimed their cells.
+        if(positions.Count==0 && hiddenCards.Count==0 && !Saved) {
+            Reflow();
+            return;
+        }
+        var reserved=new HashSet<Cell>(hiddenCards.Values.Select(c=>c.Cell));
         int next=0;
         foreach(var f in all) {
             if(positions.ContainsKey(f.Path)) continue;
@@ -255,9 +283,32 @@ sealed partial class BoardLayout
             do {
                 free=new(next%columns*Stride,next/columns*Stride);
                 next++;
-            } while(Intersects(free,f.Path));
+            } while(reserved.Contains(free) || Intersects(free,f.Path));
             Place(f.Path,free);
         }
+    }
+
+    static bool WithoutOffsets(BinaryReader reader,int count,int version) {
+        long start=reader.BaseStream.Position;
+        try {
+            for(int i=0;i<count;i++) {
+                if(reader.ReadString().Length==0) return false;
+                reader.ReadInt32();reader.ReadInt32();
+                if(!new CardStyle(reader.ReadInt32(),reader.ReadInt32()).Valid) return false;
+            }
+            int marks=reader.ReadInt32();
+            if(marks<=0) return false;
+            for(int i=0;i<marks;i++) {
+                var kind=reader.ReadString();
+                if(kind is not ("Frame" or "Group" or "Arrow" or "Line")) return false;
+                reader.ReadInt32();reader.ReadInt32();reader.ReadInt32();reader.ReadInt32();
+                reader.ReadString();reader.ReadString();
+                if(kind=="Frame") reader.ReadByte();
+                if(kind=="Arrow" && version>=10) reader.ReadUInt16();
+            }
+            return reader.BaseStream.Position==reader.BaseStream.Length;
+        } catch(Exception ex) when(ex is IOException or FormatException or ArgumentException) {return false;}
+        finally {reader.BaseStream.Position=start;}
     }
 
     static int Region(int value)=>(int)Math.Floor((double)value/Span);
@@ -338,27 +389,31 @@ sealed partial class BoardLayout
             if(portable) FolderData.Prepare(file);
             else Directory.CreateDirectory(Path.GetDirectoryName(file));
             using(var writer=new BinaryWriter(File.Open(temporary,FileMode.CreateNew,FileAccess.Write,FileShare.None))) {
-                bool arrows=Marks.Any(m=>m.Kind=="Arrow" && (m.ArrowTint!=0 || m.ArrowWeight!=0));
+                bool Keep(string id)=>positions.ContainsKey(id) || hiddenCards.ContainsKey(id) || Marks.Any(m=>m.Width>0 && m.End==id);
+                var links=hiddenLinks.Where(m=>Keep(m.Text) && Keep(m.End)).ToArray();
+                bool arrows=Marks.Concat(links).Any(m=>m.Kind=="Arrow" && (m.ArrowTint!=0 || m.ArrowWeight!=0));
                 bool frames=arrows || Marks.Any(m=>m.Kind=="Frame" && (m.FrameTint!=0 || m.Style!=NoteStyle.Tinted));
                 bool formatted=frames || Marks.Any(m=>m.Formatting.Length>0);
                 bool notes=Marks.Any(m=>m.Kind=="Note");
                 writer.Write((portable?10:0)+(arrows?10:frames?9:formatted?8:notes?7:4));
-                writer.Write(positions.Count);
-                foreach(var key in System.Linq.Enumerable.OrderBy(positions.Keys,k=>k==path?int.MaxValue:layers[k])) {
+                writer.Write(positions.Count+hiddenCards.Count);
+                void WriteCard(string key,Cell cell,CardStyle style) {
                     writer.Write(Updated(key));
-                    writer.Write(positions[key].Column);
-                    writer.Write(positions[key].Row);
+                    writer.Write(cell.Column);
+                    writer.Write(cell.Row);
                     // Versions 5 and later reserve two doubles for card offsets.
                     if(formatted || notes) {
                         writer.Write(0d);
                         writer.Write(0d);
                     }
-                    var style=StyleOf(key);
                     writer.Write(style.Size);
                     writer.Write(style.Tint);
                 }
-                writer.Write(Marks.Count);
-                foreach(var m in Marks) {
+                foreach(var key in positions.Keys.OrderBy(k=>k==path?int.MaxValue:layers[k]))
+                    WriteCard(key,positions[key],StyleOf(key));
+                foreach(var pair in hiddenCards) WriteCard(pair.Key,pair.Value.Cell,pair.Value.Style);
+                writer.Write(Marks.Count+links.Length);
+                foreach(var m in Marks.Concat(links)) {
                     writer.Write(m.Kind); writer.Write(m.Start.Column); writer.Write(m.Start.Row);
                     writer.Write(m.Width); writer.Write(m.Height);
                     writer.Write(m.Kind is "Line" or "Arrow"?Updated(m.Text):m.Text);
@@ -376,15 +431,17 @@ sealed partial class BoardLayout
                         if(formatted) writer.Write(m.Formatting);
                     }
                 }
+                writer.Flush();
+                ((FileStream)writer.BaseStream).Flush(true);
             }
-            if(File.Exists(file)) File.Replace(temporary,file,null);
-            else File.Move(temporary,file);
+            stamp=FolderData.Commit(file,temporary,stamp);
             if(path!=null) layers[path]=++front;
             if(names==null) Revision++;
             Saved=true;
             return true;
         } catch(Exception ex) when(ex is IOException or UnauthorizedAccessException) {
-            Error="Could not save the change. Refresh to retry.";
+            Diagnostics.Record("board-save",ex);
+            Error=ex is FolderData.Conflict ? ex.Message : "Could not save the change. Refresh to retry.";
             try {File.Delete(temporary);} catch(IOException) {} catch(UnauthorizedAccessException) {}
             return false;
         }

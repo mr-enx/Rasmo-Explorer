@@ -4,7 +4,7 @@ try {
     $framework = "$env:windir\Microsoft.NET\Framework64\v4.0.30319"
     $sdk = dotnet --version
     $roslyn = Join-Path (Split-Path (Get-Command dotnet).Source) "sdk\$sdk\Roslyn\bincore\csc.dll"
-    $refs = 'mscorlib','Microsoft.CSharp','System','System.Core','System.Drawing','System.Xaml','System.Xml','WPF\WindowsBase','WPF\PresentationFramework','WPF\PresentationCore' |
+    $refs = 'mscorlib','Microsoft.CSharp','System','System.Core','System.Data','System.Drawing','System.Xaml','System.Xml','WPF\WindowsBase','WPF\PresentationFramework','WPF\PresentationCore' |
         ForEach-Object { "/reference:$framework\$_.dll" }
     New-Item -ItemType Directory -Force dist | Out-Null
     & .\icon.ps1

@@ -107,7 +107,7 @@ sealed partial class FileView
             masonryRatios[index]=ratio;
             if(masonryPending) return;
             masonryPending=true;
-            Dispatcher.BeginInvoke(new Action(()=>{
+            Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Background,new Action(()=>{
                 masonryPending=false;
                 if(Mode==Mode.Masonry) LayoutMasonry();
             }));
@@ -121,6 +121,8 @@ sealed partial class FileView
         preview.Children.Add(Icon(file,72,true));
         if(file.Folder || file.Size<=0 || Path.GetExtension(file.Path).ToLowerInvariant() is not (".txt" or ".md")) return;
         preview.Loaded+=async (_,_)=>{
+            await Task.Delay(45);
+            if(!preview.IsLoaded || preview.Children.Count==0 || preview.Children[0] is TextBlock) return;
             string snippet=await Task.Run(()=>ReadSnippet(file.Path));
             if(string.IsNullOrWhiteSpace(snippet) || !preview.IsLoaded) return;
             var body=Text(snippet,14,"292824");

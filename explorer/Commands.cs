@@ -80,6 +80,8 @@ sealed partial class Explorer
                 Refresh();
             },Files.ShowHidden),
             Line(),
+            Option("Restore previous tabs",()=>{restoreTabs=!restoreTabs;ExplorerPreferences.Save(("RestoreTabs",restoreTabs?1:0));},restoreTabs),
+            Option("Find duplicate files",FindDuplicates),
             InstallationOption()
         });
         buttons.Add(more);
@@ -128,6 +130,8 @@ sealed partial class Explorer
         yield return Option("Descending",()=>SetSort(current.Sort,true),current.Desc);
     }
     IEnumerable<FrameworkElement> ViewOptions() {
+        yield return Option("Compact view",files.ToggleCompact,files.Compact);
+        yield return Line();
         for(int i=0;i<viewNames.Length;i++) {
             var mode=(Mode)i;
             if(mode==Mode.Board) yield return Line();
@@ -140,6 +144,7 @@ sealed partial class Explorer
         ExplorerPreferences.Save(("ViewMode",(int)mode));
     }
     void View(Mode mode,bool remember=true) {
+        if(FullBoard && mode!=Mode.Board) FullScreen();
         SetFileMode();
         if(remember) RememberView(mode);
         else if(current.Path==Files.Home) current.HomeMode=mode;
@@ -149,6 +154,7 @@ sealed partial class Explorer
     }
     void ToggleDetails() {
         if(details.Visibility!=Visibility.Visible) {ShowSection(section);return;}
+        sizing?.Cancel();
         details.Visibility=Visibility.Collapsed;
         previews?.Cancel();
         if(activeDocument!=null) web.Focus();
@@ -163,11 +169,12 @@ sealed partial class Explorer
             shortcuts.Children.Add(b);
         }
         Put(band,shortcuts.Space(6,0,6),Dock.Right);
+        Put(band,transferLabel.Space(6,0,6),Dock.Right);
         band.Children.Add(status.Space(14));
         return band;
     }
     void CreateNew(bool folder) {
-        if(CanAddItems) CreateAt(current.Mode==Mode.Board?files.DropPosition(true):default,folder);
+        if(CanAddItems && !copying) CreateAt(current.Mode==Mode.Board?files.DropPosition(true):default,folder);
     }
     void UpdateCommands() {
         files.NavigationTools.IsEnabled=!copying;
@@ -176,12 +183,23 @@ sealed partial class Explorer
         newItem.Visibility=inBin?Visibility.Collapsed:Visibility.Visible;
         restoreItems.IsEnabled=removeItems.IsEnabled=inBin && files.SelectionCount>0;
         emptyBin.IsEnabled=inBin && entries.Length>0;
-        newItem.IsEnabled=CanAddItems;
+        newItem.IsEnabled=CanAddItems && !copying;
         cutItem.IsEnabled=files.CanCutSelection;
         copyItem.IsEnabled=files.CanCopySelection;
         renameItem.IsEnabled=files.CanCutSelection;
         deleteItem.IsEnabled=files.CanDeleteBoardSelection;
         pasteItem.IsEnabled=CanAddItems && clipboardReady;
+    }
+    System.Threading.CancellationTokenSource sizing;
+    async void FolderSize(Entry file,TextBlock label) {
+        using var request=sizing=new();
+        try {
+            await System.Threading.Tasks.Task.Delay(300,request.Token);
+            int skipped=0;
+            long total=await System.Threading.Tasks.Task.Run(()=>Scan.Size(file.Path,request.Token,()=>skipped++),request.Token);
+            if(!request.IsCancellationRequested) label.Text="Size   "+FileView.Bytes(total)+(skipped>0?" (partial)":"");
+        } catch(OperationCanceledException){} catch(Exception){label.Text="Size unavailable";}
+        finally {if(sizing==request) sizing=null;}
     }
     void UpdateSelection() {
         UpdateCommands();
@@ -189,12 +207,14 @@ sealed partial class Explorer
         var file=files.Selected;
         status.Text=files.Count+(files.Count==1?" item":" items");
         if(file!=null) status.Text+="    |    1 item selected    "+file.SizeText;
-        else if(files.SelectionCount>1) status.Text+="    |    "+files.SelectionCount+" items selected";
-        if(files.ResultStatus.Length>0) status.Text=files.ResultStatus;
+        else if(files.SelectionCount>1) status.Text+="    |    "+files.SelectionCount+" items selected    "+files.SelectedSize();
+        if(searchState.Length>0) status.Text+="    |    "+searchState;
+        if(files.Mode==Mode.Board && files.ResultStatus.Length>0) status.Text=files.ResultStatus;
         if(files.LayoutError!=null) status.Text=files.LayoutError;
         status.ToolTip=files.LayoutError;
         fileCommands.Visibility=files.Mode==Mode.Board || current.Path==Files.Bin?Visibility.Collapsed:Visibility.Visible;
         RefreshResults();
+        sizing?.Cancel();sizing=null;
         info.Children.Clear();
         if(activeDocument!=null) {
             fileCommands.Visibility=files.NavigationTools.Visibility=Visibility.Collapsed;
@@ -226,6 +246,11 @@ sealed partial class Explorer
             text.TextWrapping=TextWrapping.Wrap;
             info.Children.Add(text);
         }
+        if(file.Folder && !file.InBin && System.IO.Path.IsPathRooted(file.Path)) {
+            var size=Text("Calculating size…",12,"BDBDBD").Space(0,8);
+            info.Children.Add(size);
+            FolderSize(file,size);
+        }
         Field("Type",file.Type);
         Field("Size",file.SizeText);
         Field("Date modified",file.DateText);
@@ -233,6 +258,10 @@ sealed partial class Explorer
         else Field("Path",file.Path);
     }
     void Keys(object sender,KeyEventArgs e) {
+        if(e.Key==Key.F11 && files.Mode==Mode.Board && activeDocument==null ||
+           FullBoard && e.Key==Key.Escape && !files.TypingNote && !files.TypingFrame && !files.BoardGestureActive) {
+            FullScreen();e.Handled=true;return;
+        }
         if(activeDocument==null && files.Mode==Mode.Board && e.Key==Key.F && Keyboard.Modifiers==ModifierKeys.Control) {
             ShowSection(Section.Search);
             e.Handled=true;
@@ -255,7 +284,7 @@ sealed partial class Explorer
         var mods=Keyboard.Modifiers;
         if(key==Key.Escape && menu?.IsOpen==true) menu.IsOpen=false;
         else if(key==Key.Escape && address.IsVisible) EndEdit();
-        else if(key==Key.Escape && search.IsKeyboardFocused) { search.Clear();files.Focus(); }
+        else if(key==Key.Escape && (search.IsKeyboardFocused || files.IsKeyboardFocusWithin && current.Filter.Length>0 && !files.BoardGestureActive)) { search.Clear();files.Focus(); }
         else if(files.Mode==Mode.Board && search.IsKeyboardFocused && key==Key.Enter)
             files.Find(search.Text,mods.HasFlag(ModifierKeys.Shift)?-1:1);
         else if(!copying && !search.IsKeyboardFocused && !address.IsKeyboardFocused &&

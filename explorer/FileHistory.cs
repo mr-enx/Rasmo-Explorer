@@ -13,18 +13,19 @@ namespace Rasmo.Explorer;
 sealed partial class FileView
 {
     static long sequence;
-    sealed record Edit(Action Back,Action Forward) { public long Stamp=++sequence; }
+    sealed record Edit(Action Back,Action Forward,bool ShellWork) { public long Stamp=++sequence; }
     readonly Stack<Edit> undo=new(),redo=new();
 
-    void Remember(Action back,Action forward) {
-        undo.Push(new(back,forward));
+    void Remember(Action back,Action forward,bool shellWork=false) {
+        undo.Push(new(back,forward,shellWork));
         redo.Clear();
         foreach(var journal in histories.Values)
             journal.Steps.RemoveRange(journal.Index+1,journal.Steps.Count-journal.Index-1);
         UpdateTravel();
     }
-    internal void NavigateHistory(int direction) {
-        if(BoardGestureActive) return;
+    bool historyBusy;
+    internal async void NavigateHistory(int direction) {
+        if(BoardGestureActive || historyBusy) return;
         bool back=direction<0;
         var source=back?undo:redo;
         if(history!=null) {
@@ -39,7 +40,22 @@ sealed partial class FileView
         var edit=source.Peek();
         try {
             foreach(var tile in visible.Values) MediaCard.Release(tile);
-            (back?edit.Back:edit.Forward)();
+            var run=back?edit.Back:edit.Forward;
+            if(edit.ShellWork) {
+                historyBusy=true;
+                var owner=Window.GetWindow(this);
+                owner.IsEnabled=false;
+                try {
+                    var done=new System.Threading.Tasks.TaskCompletionSource<bool>();
+                    var worker=new System.Threading.Thread(()=>{
+                        try {run();done.SetResult(true);}
+                        catch(Exception ex) {done.SetException(ex);}
+                    });
+                    worker.SetApartmentState(System.Threading.ApartmentState.STA);
+                    worker.Start();
+                    await done.Task;
+                } finally {historyBusy=false;owner.IsEnabled=true;}
+            } else run();
             source.Pop();
             edit.Stamp=++sequence;
             (back?redo:undo).Push(edit);
@@ -71,7 +87,8 @@ sealed partial class FileView
     }
     void MoveBatch(string[] from,string[] to,string[] ids,bool rename) {
         var originals=new HashSet<string>(from,StringComparer.OrdinalIgnoreCase);
-        if(to.Distinct(StringComparer.OrdinalIgnoreCase).Count()!=to.Length) throw new IOException("Duplicate names.");
+        var targets=new HashSet<string>(to,StringComparer.OrdinalIgnoreCase);
+        if(targets.Count!=to.Length) throw new IOException("Duplicate names.");
         for(int i=0;i<from.Length;i++) {
             CheckItem(from[i],ids[i]);
             if(!rename || !originals.Contains(to[i])) RequireFree(to[i]);
@@ -87,11 +104,14 @@ sealed partial class FileView
             var pending=(string[])from.Clone();
             // Stage overlapping names, including case-only changes.
             if(rename) for(int i=0;i<from.Length;i++) {
-                if(from[i]==to[i] || !to.Contains(from[i],StringComparer.OrdinalIgnoreCase)) continue;
+                if(from[i]==to[i] || !targets.Contains(from[i])) continue;
                 pending[i]=Path.Combine(Path.GetDirectoryName(from[i]),Guid.NewGuid().ToString("N"));
                 Move(i,from[i],pending[i]);
             }
             for(int i=0;i<from.Length;i++) if(pending[i]!=to[i]) Move(i,pending[i],to[i]);
+            if(rename && board && gridLayout!=null && items.Any(e=>originals.Contains(e.Path)) &&
+               !gridLayout.SaveNames(from.Zip(to,(a,b)=>(a,b)).ToDictionary(x=>x.a,x=>x.b,StringComparer.OrdinalIgnoreCase)))
+                throw new IOException(gridLayout.Error??"Cannot save the renamed board items.");
         } catch(Exception ex) {
             var errors=new List<string>{ex.Message};
             foreach(var change in changes) {
@@ -102,8 +122,6 @@ sealed partial class FileView
             }
             throw new IOException(string.Join("\n",errors),ex);
         }
-        if(rename && board && gridLayout!=null && items.Any(e=>originals.Contains(e.Path)))
-            gridLayout.SaveNames(from.Zip(to,(a,b)=>(a,b)).ToDictionary(x=>x.a,x=>x.b,StringComparer.OrdinalIgnoreCase));
     }
     internal void RenamePaths(string[] from,string[] to) {
         var ids=from.Select(Identity).ToArray();
@@ -173,11 +191,11 @@ sealed partial class FileView
     }
     internal void RecordCreation(string[] paths) {
         var batch=paths.Select(p=>new Recycled(p)).ToArray();
-        Remember(()=>RecycleBatch(batch,true),()=>RecycleBatch(batch,false));
+        Remember(()=>RecycleBatch(batch,true),()=>RecycleBatch(batch,false),true);
     }
     internal void RecyclePaths(string[] paths) {
         var batch=paths.Select(p=>new Recycled(p)).ToArray();
         RecycleBatch(batch,true);
-        Remember(()=>RecycleBatch(batch,false),()=>RecycleBatch(batch,true));
+        Remember(()=>RecycleBatch(batch,false),()=>RecycleBatch(batch,true),true);
     }
 }

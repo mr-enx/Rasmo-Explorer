@@ -2,7 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
-using System.Text;
+using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 using System.Windows;
 using System.Windows.Controls;
@@ -22,7 +22,29 @@ sealed partial class Explorer
     readonly JavaScriptSerializer json=new(){MaxJsonLength=70*1024*1024};
     readonly DispatcherTimer autosave=new(){Interval=TimeSpan.FromMilliseconds(350)};
     readonly Dictionary<string,string> drafts=new();
-    readonly Dictionary<string,string> opened=new();
+    readonly Dictionary<string,string> opened=new(),documentStamps=new();
+    bool closeReady,closingEditor;
+    string closeRequest;
+    async void DrainEditor() {
+        if(closingEditor) return;
+        closingEditor=true;
+        var id=closeRequest=Guid.NewGuid().ToString("N");
+        web.IsEnabled=false;
+        try {
+            SendEditor(new {action="drain",id});
+            await System.Threading.Tasks.Task.Delay(5000);
+            if(closeRequest!=id) return;
+        } catch(Exception ex) {System.Diagnostics.Debug.WriteLine(ex);}
+        if(closeRequest==id) {
+            closeRequest=null;closingEditor=false;web.IsEnabled=true;
+            if(MessageBox.Show(this,"The editor did not respond. Close without the latest changes?","Documents",
+                MessageBoxButton.YesNo,MessageBoxImage.Warning,MessageBoxResult.No)==MessageBoxResult.Yes) FinishClose();
+        }
+    }
+    void FinishClose() {
+        closeRequest=null;closingEditor=false;closeReady=true;
+        Dispatcher.InvokeAsync(Close);
+    }
     string documentRoot=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"RasmoExplorer","Documents");
     string documentPage="";
     string activeDocument;
@@ -42,14 +64,17 @@ sealed partial class Explorer
         setEditorTheme=EditorTheme;
         documents.Children.Add(Text("Opening document…",15,"475569").Space(30));
         documents.Children.Add(web);
-        autosave.Tick+=(_,_)=>FlushDocuments();
+        autosave.Tick+=(_,_)=>AutoSave();
         Closing+=(_,e)=>{
+            if(jobs.Count>0) {e.Cancel=true;MessageBox.Show(this,"Wait for queued transfers to finish.","File transfers");return;}
+            if(webReady && !closeReady) {e.Cancel=true;DrainEditor();return;}
             if(!FlushDocuments()) {
                 e.Cancel=MessageBox.Show(this,"Your document could not be saved. Close without saving?","Documents",
                     MessageBoxButton.YesNo,MessageBoxImage.Warning,MessageBoxResult.No)!=MessageBoxResult.Yes;
             }
+            if(e.Cancel) {closeReady=false;web.IsEnabled=true;}
         };
-        Closed+=(_,_)=>web.Dispose();
+        Closed+=(_,_)=>{closeRequest=null;autosave.Stop();web.Dispose();};
 
     }
 
@@ -60,9 +85,19 @@ sealed partial class Explorer
         FlushDocuments();
         files.Visibility=Visibility.Visible;
         documents.Visibility=Visibility.Collapsed;
+        EditorMemory(true);
         files.NavigationTools.Visibility=Visibility.Visible;
         UpdateSelection();
         if(refreshAfterExport) {refreshAfterExport=false;Refresh();}
+    }
+
+    void EditorMemory(bool inactive) {
+        if(!webReady) return;
+        try {
+            web.CoreWebView2.MemoryUsageTargetLevel=inactive?CoreWebView2MemoryUsageTargetLevel.Low:CoreWebView2MemoryUsageTargetLevel.Normal;
+        } catch(Exception ex) when(ex is NotImplementedException or System.Runtime.InteropServices.COMException or NotSupportedException) {
+            System.Diagnostics.Debug.WriteLine(ex.Message);
+        }
     }
 
     static string DocumentKey(string folder)=>FolderData.Hash(folder.TrimEnd('\\'));
@@ -78,6 +113,7 @@ sealed partial class Explorer
         activeDocument=DocumentKey(current.Path)+page;
         files.Visibility=Visibility.Collapsed;
         documents.Visibility=Visibility.Visible;
+        EditorMemory(false);
         UpdateSelection();
         RenderPages();
         try {
@@ -92,7 +128,7 @@ sealed partial class Explorer
             browser.Settings.IsStatusBarEnabled=false;
             browser.Settings.AreDefaultContextMenusEnabled=false;
             browser.Settings.IsZoomControlEnabled=false;
-            browser.SetVirtualHostNameToFolderMapping("editor.rasmo.invalid",Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"editor"),CoreWebView2HostResourceAccessKind.DenyCors);
+            browser.SetVirtualHostNameToFolderMapping("editor.rasmo.invalid",Path.Combine(Path.GetDirectoryName(typeof(Explorer).Assembly.Location),"editor"),CoreWebView2HostResourceAccessKind.DenyCors);
             browser.NavigationStarting+=(_,e)=>{e.Cancel=e.Uri!=EditorPage;};
             browser.NewWindowRequested+=(_,e)=>e.Handled=true;
             browser.WebMessageReceived+=EditorMessage;
@@ -116,8 +152,12 @@ sealed partial class Explorer
         try {
             Directory.CreateDirectory(documentRoot);
             string path=FolderData.PathFor(current.Path,"document"+documentPage+".json");
+            FolderData.Recover(path);
             string file=FolderData.Import(Path.Combine(documentRoot,key+".json"),path);
-            if(!drafts.TryGetValue(key,out var data) && File.Exists(file)) data=File.ReadAllText(file);
+            if(!drafts.TryGetValue(key,out var data)) {
+                documentStamps[key]=FolderData.Stamp(path);
+                if(File.Exists(file)) data=File.ReadAllText(file);
+            }
             opened[key]=path;
             SendEditor(new {action="load",key,title=pages.Find(p=>p.Doc && p.Id==documentPage)?.Name??Files.Label(current.Path),data});
             if(file!=path) SendEditor(new {action="error",key,message="Document is local only. Check folder permissions."});
@@ -125,24 +165,58 @@ sealed partial class Explorer
         } catch(Exception ex) {EditorFailed(ex.Message);}
     }
 
+    Task<string> saving;
+    string savingKey,savingData;
+
+    async void AutoSave() {
+        autosave.Stop();
+        if(saving!=null || activeDocument==null || !drafts.TryGetValue(activeDocument,out var data)) return;
+        var key=activeDocument;
+        string path=opened[key],expected=documentStamps[key];
+        savingKey=key;
+        savingData=data;
+        var work=saving=Task.Run(()=>FolderData.SaveText(path,data,expected));
+        try {await work;} catch(Exception) { /* The same task is observed by CompleteSave. */ }
+        if(saving==work) CompleteSave();
+    }
+
+    void CompleteSave() {
+        var key=savingKey;
+        var data=savingData;
+        var work=saving;
+        saving=null;savingKey=null;savingData=null;
+        try {
+            var revision=work.GetAwaiter().GetResult();
+            if(!opened.ContainsKey(key)) return;
+            documentStamps[key]=revision;
+            if(!drafts.TryGetValue(key,out var latest)) return;
+            if(!ReferenceEquals(latest,data)) {autosave.Start();return;}
+            drafts.Remove(key);
+            SavedDocument(key);
+        } catch(Exception ex) {DocumentError(key,ex);}
+    }
+    void SavedDocument(string key) {
+        if(activeDocument!=key) return;
+        SendEditor(new {action="saved",key});
+        var currentPage=pages.Find(p=>p.Doc && p.Id==documentPage);
+        if(documentPreview!=null && currentPage!=null)
+            PreviewPage(documentPreview,currentPage,entries,previews.Token);
+    }
+    void DocumentError(string key,Exception ex) {
+        Diagnostics.Record("document-save",ex);
+        if(activeDocument==key) SendEditor(new {action="error",message=ex is FolderData.Conflict ?
+            "File changed elsewhere. Your draft is still open. Export before closing." :
+            "Couldn't save. Check disk space and permissions."});
+    }
     bool FlushDocuments() {
+        if(saving!=null) CompleteSave();
         autosave.Stop();
         foreach(var pair in drafts.ToArray()) {
             try {
-                FolderData.Write(opened[pair.Key],stream=>{
-                    using var writer=new StreamWriter(stream,new UTF8Encoding(false));
-                    writer.Write(pair.Value);
-                });
+                documentStamps[pair.Key]=FolderData.SaveText(opened[pair.Key],pair.Value,documentStamps[pair.Key]);
                 drafts.Remove(pair.Key);
-                if(activeDocument==pair.Key) {
-                    SendEditor(new {action="saved",key=pair.Key});
-                    var currentPage=pages.Find(p=>p.Doc && p.Id==documentPage);
-                    if(documentPreview!=null && currentPage!=null)
-                        PreviewPage(documentPreview,currentPage,entries,previews.Token);
-                }
-            } catch(Exception ex) when(ex is IOException or UnauthorizedAccessException) {
-                if(activeDocument==pair.Key) SendEditor(new {action="error",message="Couldn't save. Check disk space and permissions."});
-            }
+                SavedDocument(pair.Key);
+            } catch(Exception ex) when(ex is IOException or UnauthorizedAccessException) {DocumentError(pair.Key,ex);}
         }
         return drafts.Count==0;
     }
@@ -151,6 +225,13 @@ sealed partial class Explorer
         if(e.Source!=EditorPage) return;
         try {
             var data=json.Deserialize<Dictionary<string,string>>(e.WebMessageAsJson);
+            if(data.TryGetValue("action",out var action) && action=="drained") {
+                if(closingEditor && data["id"]==closeRequest) {
+                    if(data["ok"]=="yes") FinishClose();
+                    else {closeRequest=null;closingEditor=false;web.IsEnabled=true;}
+                }
+                return;
+            }
             if(!data.TryGetValue("key",out var key) || !opened.ContainsKey(key)) return;
             switch(data["action"]) {
                 case "save":

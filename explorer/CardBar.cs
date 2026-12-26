@@ -57,6 +57,7 @@ sealed partial class FileView
             foreach(var file in selection) {
                 if(visible.TryGetValue(Array.IndexOf(items,file),out var tile)) MediaCard.Release(tile);
             }
+            if(!FileOwners.Confirm(Window.GetWindow(this),selection.Select(f=>f.Path),"delete")) return;
             RecyclePaths(selection.Select(f=>f.Path).ToArray());
             if(marks.Length>0 && !gridLayout.RemoveMarks(marks))
                 MessageBox.Show(Window.GetWindow(this),"Could not remove the selected annotations.","Delete failed");

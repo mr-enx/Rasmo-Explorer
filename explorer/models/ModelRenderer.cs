@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.IO.MemoryMappedFiles;
 using System.Runtime.InteropServices;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
@@ -14,7 +15,7 @@ static unsafe class ModelRenderer
     struct Face { public uint count; public uint* indices; }
     struct Point { public float x,y,z; }
     [DllImport("Assimp64.dll",CallingConvention=CallingConvention.Cdecl)]
-    static extern Scene* aiImportFileFromMemory(byte[] data,uint length,uint flags,string hint);
+    static extern Scene* aiImportFileFromMemory(byte* data,uint length,uint flags,string hint);
     [DllImport("Assimp64.dll",CallingConvention=CallingConvention.Cdecl)]
     static extern void aiReleaseImport(Scene* scene);
 
@@ -24,9 +25,17 @@ static unsafe class ModelRenderer
 
     static int Main(string[] args) {
         try {
-            var data=File.ReadAllBytes(args[0]);
+            using var input=File.OpenRead(args[0]);
+            if(input.Length==0 || input.Length>uint.MaxValue) return 1;
             const uint triangulate=8,preTransformVertices=256;
-            var scene=aiImportFileFromMemory(data,(uint)data.Length,triangulate|preTransformVertices,Path.GetExtension(args[0]).Substring(1).ToLowerInvariant());
+            Scene* scene;
+            using(var mapped=MemoryMappedFile.CreateFromFile(input,null,0,MemoryMappedFileAccess.Read,HandleInheritability.None,true))
+            using(var view=mapped.CreateViewAccessor(0,0,MemoryMappedFileAccess.Read)) {
+                byte* data=null;
+                view.SafeMemoryMappedViewHandle.AcquirePointer(ref data);
+                try {scene=aiImportFileFromMemory(data,(uint)input.Length,triangulate|preTransformVertices,Path.GetExtension(args[0]).Substring(1).ToLowerInvariant());}
+                finally {view.SafeMemoryMappedViewHandle.ReleasePointer();}
+            }
             if(scene==null) return 1;
             try { Draw(scene); } finally { aiReleaseImport(scene); }
             if(!Array.Exists(pixels,p=>p!=0)) return 1;

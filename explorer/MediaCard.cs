@@ -19,8 +19,9 @@ namespace Rasmo.Explorer;
 
 static class MediaCard
 {
-    static readonly SemaphoreSlim workers=new(3);
-    static readonly Dictionary<(string,DateTime,long,int), (BitmapSource image,int count)> cache=new();
+    static readonly SemaphoreSlim workers=new(Math.Max(1,Math.Min(4,Environment.ProcessorCount/2)));
+    static readonly PreviewCache cache=new(48,96);
+    internal static void Trim()=>cache.Trim(8*1024*1024);
     static readonly string ffmpeg=(Environment.GetEnvironmentVariable("PATH")??"").Split(';')
         .Where(Path.IsPathRooted).Select(p=>Path.Combine(p.Trim('"'),"ffmpeg.exe")).FirstOrDefault(File.Exists);
     static BitmapSource Decode(Stream stream) {
@@ -59,9 +60,11 @@ static class MediaCard
             var source=await StorageFile.GetFileFromPathAsync(path);
             using var stream=await source.OpenReadAsync();
             var doc=await PdfDocument.LoadFromStreamAsync(stream);
+            cancel.ThrowIfCancellationRequested();
             using var pdfPage=doc.GetPage((uint)page);
             using var buffer=new InMemoryRandomAccessStream();
             await pdfPage.RenderToStreamAsync(buffer,new PdfPageRenderOptions{DestinationWidth=512});
+            cancel.ThrowIfCancellationRequested();
             buffer.Seek(0);
             using var data=buffer.AsStreamForRead();
             return (Decode(data),(int)doc.PageCount);
@@ -76,15 +79,15 @@ static class MediaCard
                 try {return (Convert(ffmpeg,cover,cancel),1);}
                 catch(IOException) {return (null,1);}
             }
-            string args=$"-nostdin -v error -protocol_whitelist file,pipe -i \"{path}\" -filter_complex \"[0:a:0]aformat=channel_layouts=mono,showwavespic=s=512x146:colors=white:scale=sqrt[wave]\" -map \"[wave]\" -frames:v 1 -c:v png -f image2pipe pipe:1";
+            string args=$"-nostdin -v quiet -protocol_whitelist file,pipe -i \"{path}\" -filter_complex \"[0:a:0]aformat=channel_layouts=mono,showwavespic=s=512x146:colors=white:scale=sqrt[wave]\" -map \"[wave]\" -frames:v 1 -c:v png -f image2pipe pipe:1";
             return (Convert(ffmpeg,args,cancel),1);
         }
-        if(Video(ext)) return (Convert(ffmpeg,$"-nostdin -v error -protocol_whitelist file,pipe -i \"{path}\" -frames:v 1 -vf scale=512:-1 -c:v png -f image2pipe pipe:1",cancel),1);
+        if(Video(ext)) return (Convert(ffmpeg,$"-nostdin -v quiet -protocol_whitelist file,pipe -i \"{path}\" -frames:v 1 -vf scale=512:-1 -c:v png -f image2pipe pipe:1",cancel),1);
         try {
             using var input=File.OpenRead(path);
             return (Decode(input),1);
         } catch(Exception ex) when(ex is NotSupportedException or FileFormatException) {
-            return (Convert(ffmpeg,$"-nostdin -v error -protocol_whitelist file,pipe -i \"{path}\" -vf scale=512:-1 -frames:v 1 -c:v png -f image2pipe pipe:1",cancel),1);
+            return (Convert(ffmpeg,$"-nostdin -v quiet -protocol_whitelist file,pipe -i \"{path}\" -vf scale=512:-1 -frames:v 1 -c:v png -f image2pipe pipe:1",cancel),1);
         }
     }
 
@@ -96,7 +99,7 @@ static class MediaCard
         lock(aspects) if(aspects.TryGetValue(key,out var ratio)) return ratio;
         double value=await ReadAspect(file);
         if(value>0) lock(aspects) {
-            if(aspects.Count>=16384) aspects.Clear();
+            if(aspects.Count>=16384) foreach(var stale in aspects.Keys.Take(2048).ToArray()) aspects.Remove(stale);
             aspects[key]=value;
         }
         return value;
@@ -127,9 +130,24 @@ static class MediaCard
         var ext=Path.GetExtension(file.Path).ToLowerInvariant();
         return ModelPreview.Supports(ext) || Audio(ext) || Video(ext) || ext is ".pdf" or ".png" or ".jpg" or ".jpeg" or ".webp" or ".gif" or ".svg" or ".bmp" or ".tiff" or ".tif" or ".avif" or ".heic";
     }
+    static readonly Dictionary<(string,int,DateTime,long),DateTime> unavailable=new();
     internal static async Task<(BitmapSource image,int count)> Thumbnail(Entry file,int page,CancellationToken token) {
-        var key=(file.Path,file.Modified,file.Size,page);
-        if(cache.TryGetValue(key,out var result)) return result;
+        token.ThrowIfCancellationRequested();
+        var key=(file.Path,page,file.Modified,file.Size);
+        if(unavailable.TryGetValue(key,out var retry) && retry>DateTime.UtcNow)
+            throw new IOException("Preview unavailable");
+        try {
+            var result=await cache.Get(key,stop=>DecodePage(file,page,stop),token);
+            unavailable.Remove(key);
+            return result;
+        } catch(Exception ex) when(!token.IsCancellationRequested && ex is IOException or NotSupportedException or FileFormatException) {
+            if(unavailable.Count>=128) unavailable.Clear();
+            unavailable[key]=DateTime.UtcNow.AddSeconds(15);
+            throw;
+        }
+    }
+    static async Task<(BitmapSource image,int count)> DecodePage(Entry file,int page,CancellationToken token) {
+        (BitmapSource image,int count) result;
         if(ModelPreview.Supports(Path.GetExtension(file.Path).ToLowerInvariant())) {
             result=(await ModelPreview.Load(file,token),1);
         } else {
@@ -139,8 +157,6 @@ static class MediaCard
             } finally {workers.Release();}
         }
         token.ThrowIfCancellationRequested();
-        if(cache.Count>=64) cache.Remove(cache.Keys.First());
-        cache[key]=result;
         return result;
     }
 
@@ -205,10 +221,6 @@ static class MediaCard
         }
     }
 
-    internal static bool Playable(Entry file) {
-        var ext=Path.GetExtension(file.Path).ToLowerInvariant();
-        return !file.Folder && file.Size!=0 && (Audio(ext) || Video(ext));
-    }
     internal static void Attach(Grid host,Entry file,Border tile,PlaybackBar bar,Action<double> aspectReady=null) {
         string ext=Path.GetExtension(file.Path).ToLowerInvariant();
         bool video=Video(ext);
@@ -232,6 +244,7 @@ static class MediaCard
         async void Load(int requested) {
             if(requested<0 || requested>=count) return;
             request?.Cancel();
+            request?.Dispose();
             request=new();
             var token=request.Token;
             try {
@@ -258,7 +271,7 @@ static class MediaCard
               catch(Exception ex) {if(!token.IsCancellationRequested) label.Text="—";Debug.WriteLine(ex.Message);}
         }
         host.Loaded+=(_,_)=>Load(page);
-        host.Unloaded+=(_,_)=>request?.Cancel();
+        host.Unloaded+=(_,_)=>{request?.Cancel();request?.Dispose();request=null;};
         if(pdf) {
             var prev=Btn(Glyph("\uE76B",11),()=>Load(page-1),"Previous page",26);
             var next=Btn(Glyph("\uE76C",11),()=>Load(page+1),"Next page",26);
@@ -282,7 +295,7 @@ static class MediaCard
         }
     }
 
-    internal sealed record VideoControls(Action<double> Hover,Action<double> Click,Action<double> SetZoom,Action Close,Action Toggle,Action Stop,Action<double> Seek);
+    internal sealed record VideoControls(Action<double> Hover,Action<double> Click,Action<double> SetZoom,Action Close,Action Toggle,Action<double> Seek);
     internal static void ClickVideo(Border tile,double x) {
         if(tile.Tag is VideoControls video && tile.ActualWidth>0) video.Click(x/tile.ActualWidth);
     }
@@ -464,7 +477,7 @@ static class MediaCard
             Hover(e.GetPosition(host).X/host.ActualWidth);
         };
         host.MouseLeave+=(_,_)=>{hovering=false;bubble.Visibility=Visibility.Hidden;};
-        tile.Tag=controls=new VideoControls(Hover,Click,SetZoom,Close,Toggle,Stop,Seek);
+        tile.Tag=controls=new VideoControls(Hover,Click,SetZoom,Close,Toggle,Seek);
         tile.Unloaded+=(_,_)=>Close();
     }
 }

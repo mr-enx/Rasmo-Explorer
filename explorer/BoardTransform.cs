@@ -187,12 +187,13 @@ sealed partial class FileView
         if((point-pointerStart).Length>=SystemParameters.MinimumHorizontalDragDistance) dragged=true;
         var delta=default(Cell).Offset(point-pointerStart,GridStep);
         if(delta==lastOffset) return;
-        if(lastOffset!=default) gridLayout.Rollback(originalLayout);
+        if(lastOffset!=default && !MovingGroup) gridLayout.Rollback(originalLayout);
         lastOffset=delta;
         int dw=delta.Column*edgeX,dh=delta.Row*edgeY;
         validPreview=true;
         if(MovingGroup) {
             validPreview=gridLayout.PreviewGroupMove(originalLayout,groupPaths,groupAreas,delta);
+            if(!validPreview) gridLayout.Rollback(originalLayout);
         } else if(originalMark==null) {
             int rows=gridLayout.Rows(Selected.Path,initialSize);
             int change=Math.Abs(dw)>=Math.Abs(dh)?dw:(int)Math.Round(dh*initialSize/(double)rows);
