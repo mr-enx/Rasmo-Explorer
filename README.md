@@ -3,6 +3,8 @@
 **A Windows file manager with a built-in board view**  
 Created by [Benyamin Mehrabifar · Genius-Programmer.com](https://Genius-Programmer.com)
 
+**[Download Rasmo Explorer v1.3.0 for Windows x64](https://github.com/mr-enx/Rasmo-Explorer/releases/download/v1.3.0/RasmoExplorer-v1.3.0-windows-x64.zip)** · [All releases](https://github.com/mr-enx/Rasmo-Explorer/releases) · [Build from source](#build-from-source)
+
 Open a folder in Rasmo and you’ll recognize the tabs, address bar, file list and thumbnails from Windows File Explorer. Choose **View → Board** and that same folder becomes a zoomable workspace.
 
 [![From a familiar file list to dragging a video onto the board and playing it](preview.gif)](https://raw.githubusercontent.com/mr-enx/Rasmo-Explorer/main/Rasmo-Explorer.mp4)
@@ -10,6 +12,29 @@ Open a folder in Rasmo and you’ll recognize the tabs, address bar, file list a
 **[Download the full 73-second demo with sound effects and music (MP4)](https://raw.githubusercontent.com/mr-enx/Rasmo-Explorer/main/Rasmo-Explorer.mp4)** · [Creator’s website](https://Genius-Programmer.com)
 
 [View the one-page feature comparison](overview.png)
+
+## Run or install on Windows
+
+1. Download the Windows x64 ZIP from [Rasmo Explorer v1.3.0](https://github.com/mr-enx/Rasmo-Explorer/releases/tag/v1.3.0).
+2. Extract the entire ZIP and run `RasmoExplorer.exe` with its dependencies in the extracted folder.
+3. To install Rasmo for your Windows account and register it for folders and drives, choose **⋯ → Install** in the app.
+
+The document editor requires Microsoft Edge WebView2 Runtime. ZIP and RAR operations use WinRAR. The optional File Locksmith shortcut requires PowerToys.
+
+## Build from source
+
+The [v1.3.0 source](https://github.com/mr-enx/Rasmo-Explorer/tree/v1.3.0) matches the published release. The main branch includes subsequent development.
+
+On Windows x64, install the .NET SDK, Windows 10 or 11 SDK with Windows metadata, and Node.js with npm. The build uses the Windows .NET Framework 4.x assemblies. The first build downloads the editor and preview dependencies.
+
+Run these commands in PowerShell with Git installed.
+
+```powershell
+git clone https://github.com/mr-enx/Rasmo-Explorer.git
+Set-Location Rasmo-Explorer
+powershell.exe -NoProfile -File .\explorer\build.ps1
+.\explorer\dist\RasmoExplorer.exe
+```
 
 ## From a folder to a film project
 
@@ -41,4 +66,4 @@ I’d love to see Microsoft offer Board alongside Details and Icons in Windows F
 
 [What would you put on your board?](https://github.com/mr-enx/Rasmo-Explorer/issues/new)
 
-Rasmo Explorer is an independent project. This repository contains the overview and an edited walkthrough built from Rasmo screen captures, with animated cursor movements and media playback.
+Rasmo Explorer is an independent project. The walkthrough uses Rasmo screen captures with animated cursor movements and media playback.
